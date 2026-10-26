@@ -1,0 +1,2160 @@
+import Foundation
+import ImageIO
+import SwiftUI
+import UIKit
+
+/// Selects how the viewer presents its navigation title and photo position.
+public enum PhotoViewerHeaderStyle: Equatable, Sendable {
+    /// A Photos-inspired 44-point Liquid Glass title container.
+    case photos
+
+    /// The navigation bar's standard title and subtitle presentation.
+    case system
+}
+
+/// Chooses which viewer controls are visible and which SF Symbols they use.
+/// Set an icon to `nil` to hide that control.
+public struct PhotoViewerControls: Equatable, Sendable {
+    public var closeSystemImage: String?
+    public var showsHeader: Bool
+    public var moreSystemImage: String?
+    public var shareSystemImage: String?
+    public var externalSystemImage: String?
+    public var showsPositionLabel: Bool
+
+    public init(
+        closeSystemImage: String? = "chevron.backward",
+        showsHeader: Bool = true,
+        moreSystemImage: String? = "ellipsis",
+        shareSystemImage: String? = "square.and.arrow.up",
+        externalSystemImage: String? = "safari",
+        showsPositionLabel: Bool = true
+    ) {
+        self.closeSystemImage = closeSystemImage
+        self.showsHeader = showsHeader
+        self.moreSystemImage = moreSystemImage
+        self.shareSystemImage = shareSystemImage
+        self.externalSystemImage = externalSystemImage
+        self.showsPositionLabel = showsPositionLabel
+    }
+
+    public static func photos(externalSystemImage: String = "safari") -> Self {
+        Self(externalSystemImage: externalSystemImage)
+    }
+
+    public static let minimal = Self(
+        closeSystemImage: "xmark",
+        showsHeader: false,
+        moreSystemImage: nil,
+        shareSystemImage: nil,
+        externalSystemImage: nil,
+        showsPositionLabel: true
+    )
+}
+
+/// A Photos-inspired, URL-backed image viewer for SwiftUI.
+///
+/// The viewer keeps its navigation chrome, full-size pager, zoom surface,
+/// interactive dismissal, and filmstrip as separate UIKit owners. Present it
+/// above the source view (for example in an overlay or full-screen cover) and
+/// pass the source image's global frame to receive the matched transition.
+@MainActor
+public struct PhotoViewer: View {
+    public let images: [URL]
+    @Binding public var selection: Int
+    public let title: String
+    public let headerStyle: PhotoViewerHeaderStyle
+    public let controls: PhotoViewerControls
+    public let sourceFrame: CGRect?
+    public let shareURL: URL?
+    public let externalURL: URL?
+    public let externalActionTitle: String
+    public let externalActionSystemImage: String
+    public let onDismiss: (() -> Void)?
+
+    @Environment(\.dismiss) private var environmentDismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var chromeVisible = true
+    @State private var chromeEntered = false
+    @State private var dismissRequest = 0
+    @State private var chromeBridge = PhotoViewerChromeBridge()
+
+    public init(
+        images: [URL],
+        selection: Binding<Int>,
+        title: String = "",
+        headerStyle: PhotoViewerHeaderStyle = .photos,
+        controls: PhotoViewerControls? = nil,
+        sourceFrame: CGRect? = nil,
+        shareURL: URL? = nil,
+        externalURL: URL? = nil,
+        externalActionTitle: String = "Open Original",
+        externalActionSystemImage: String = "safari",
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.images = images
+        self._selection = selection
+        self.title = title
+        self.headerStyle = headerStyle
+        self.controls = controls ?? .photos(externalSystemImage: externalActionSystemImage)
+        self.sourceFrame = sourceFrame
+        self.shareURL = shareURL
+        self.externalURL = externalURL
+        self.externalActionTitle = externalActionTitle
+        self.externalActionSystemImage = externalActionSystemImage
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        PhotoViewerHost(
+            images: images,
+            selection: $selection,
+            title: title,
+            headerStyle: headerStyle,
+            controls: controls,
+            shareURL: shareURL,
+            externalURL: externalURL,
+            externalActionTitle: externalActionTitle,
+            externalActionSystemImage: externalActionSystemImage,
+            sourceFrame: sourceFrame,
+            chromeVisible: chromeEntered && chromeVisible,
+            dismissRequest: dismissRequest,
+            reduceMotion: reduceMotion,
+            chromeBridge: chromeBridge,
+            onEntranceCompleted: {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    chromeEntered = true
+                }
+            },
+            onSingleTap: toggleChrome,
+            onDismissRequested: { dismissRequest &+= 1 },
+            onDismissed: completeDismissal
+        )
+        .ignoresSafeArea()
+        .accessibilityAction(.escape) { dismissRequest &+= 1 }
+        .onChange(of: images) { _, images in
+            selection = min(selection, max(0, images.count - 1))
+        }
+    }
+
+    /// Seeds the first transition frame when the caller already has the source
+    /// image decoded. This does not retain source-page markup or response data.
+    public static func prime(_ image: UIImage, for url: URL) {
+        guard let cgImage = image.cgImage else { return }
+        PhotoImmediateCache.shared.insertFallback(
+            DecodedPhoto(image: cgImage),
+            for: url
+        )
+    }
+
+    private func toggleChrome() {
+        if reduceMotion {
+            chromeVisible.toggle()
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                chromeVisible.toggle()
+            }
+        }
+    }
+
+    private func completeDismissal() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            environmentDismiss()
+        }
+    }
+}
+
+private struct PhotoViewerHost: UIViewControllerRepresentable {
+    let images: [URL]
+    @Binding var selection: Int
+    let title: String
+    let headerStyle: PhotoViewerHeaderStyle
+    let controls: PhotoViewerControls
+    let shareURL: URL?
+    let externalURL: URL?
+    let externalActionTitle: String
+    let externalActionSystemImage: String
+    let sourceFrame: CGRect?
+    let chromeVisible: Bool
+    let dismissRequest: Int
+    let reduceMotion: Bool
+    let chromeBridge: PhotoViewerChromeBridge
+    let onEntranceCompleted: () -> Void
+    let onSingleTap: () -> Void
+    let onDismissRequested: () -> Void
+    let onDismissed: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: $selection)
+    }
+
+    func makeUIViewController(context: Context) -> PhotoViewerNavigationController {
+        let galleryController = PhotoViewerGalleryController()
+        let navigationController = PhotoViewerNavigationController(
+            galleryController: galleryController
+        )
+        context.coordinator.connect(
+            to: galleryController.galleryView,
+            galleryController: galleryController
+        )
+        context.coordinator.updateCallbacks(from: self)
+        galleryController.updateBars(
+            title: title,
+            headerStyle: headerStyle,
+            controls: controls,
+            selection: selection,
+            imageCount: images.count,
+            shareURL: shareURL,
+            externalURL: externalURL,
+            externalActionTitle: externalActionTitle,
+            externalActionSystemImage: externalActionSystemImage
+        )
+        galleryController.galleryView.configure(
+            images: images,
+            selection: selection,
+            sourceFrame: sourceFrame,
+            chromeVisible: chromeVisible,
+            dismissRequest: dismissRequest,
+            reduceMotion: reduceMotion,
+            chromeBridge: chromeBridge
+        )
+        chromeBridge.attach(
+            navigationController: navigationController,
+            navigationBar: navigationController.navigationBar
+        )
+        chromeBridge.setVisible(chromeVisible, animated: false)
+        return navigationController
+    }
+
+    func updateUIViewController(
+        _ navigationController: PhotoViewerNavigationController,
+        context: Context
+    ) {
+        context.coordinator.updateCallbacks(from: self)
+        let galleryController = navigationController.galleryController
+        galleryController.updateBars(
+            title: title,
+            headerStyle: headerStyle,
+            controls: controls,
+            selection: selection,
+            imageCount: images.count,
+            shareURL: shareURL,
+            externalURL: externalURL,
+            externalActionTitle: externalActionTitle,
+            externalActionSystemImage: externalActionSystemImage
+        )
+        galleryController.galleryView.configure(
+            images: images,
+            selection: selection,
+            sourceFrame: sourceFrame,
+            chromeVisible: chromeVisible,
+            dismissRequest: dismissRequest,
+            reduceMotion: reduceMotion,
+            chromeBridge: chromeBridge
+        )
+        chromeBridge.attach(
+            navigationController: navigationController,
+            navigationBar: navigationController.navigationBar
+        )
+        chromeBridge.setVisible(chromeVisible, animated: true)
+    }
+
+    static func dismantleUIViewController(
+        _ navigationController: PhotoViewerNavigationController,
+        coordinator: Coordinator
+    ) {
+        navigationController.galleryController.galleryView.prepareForRemoval()
+        coordinator.chromeBridge?.detach(
+            navigationController: navigationController,
+            navigationBar: navigationController.navigationBar
+        )
+        coordinator.disconnect()
+    }
+
+    @MainActor
+    final class Coordinator {
+        private var selection: Binding<Int>
+        private weak var view: PhotoViewerGalleryView?
+        private weak var galleryController: PhotoViewerGalleryController?
+        fileprivate weak var chromeBridge: PhotoViewerChromeBridge?
+        private var onEntranceCompleted: () -> Void = {}
+        private var onSingleTap: () -> Void = {}
+        private var onDismissRequested: () -> Void = {}
+        private var onDismissed: () -> Void = {}
+
+        init(selection: Binding<Int>) {
+            self.selection = selection
+        }
+
+        func connect(
+            to view: PhotoViewerGalleryView,
+            galleryController: PhotoViewerGalleryController
+        ) {
+            self.view = view
+            self.galleryController = galleryController
+            view.onSelectionChanged = { [weak self] index in
+                guard let self, self.selection.wrappedValue != index else { return }
+                self.selection.wrappedValue = index
+            }
+            view.onEntranceCompleted = { [weak self] in self?.onEntranceCompleted() }
+            view.onSingleTap = { [weak self] in self?.onSingleTap() }
+            view.onDismissed = { [weak self] in self?.onDismissed() }
+            galleryController.onDismissRequested = { [weak self] in
+                self?.onDismissRequested()
+            }
+        }
+
+        func updateCallbacks(from representable: PhotoViewerHost) {
+            selection = representable.$selection
+            chromeBridge = representable.chromeBridge
+            onEntranceCompleted = representable.onEntranceCompleted
+            onSingleTap = representable.onSingleTap
+            onDismissRequested = representable.onDismissRequested
+            onDismissed = representable.onDismissed
+        }
+
+        func disconnect() {
+            view?.onSelectionChanged = nil
+            view?.onEntranceCompleted = nil
+            view?.onSingleTap = nil
+            view?.onDismissalInteractionChanged = nil
+            view?.onDismissed = nil
+            galleryController?.onDismissRequested = nil
+            view = nil
+            galleryController = nil
+        }
+    }
+}
+
+@MainActor
+private final class PhotoViewerChromeBridge {
+    private weak var navigationController: PhotoViewerNavigationController?
+    private weak var navigationBar: UIView?
+    private var visible = false
+    private var dismissalProgress: CGFloat = 0
+    private var dismissalActive = false
+
+    func attach(
+        navigationController: PhotoViewerNavigationController,
+        navigationBar: UIView
+    ) {
+        self.navigationController = navigationController
+        self.navigationBar = navigationBar
+        apply()
+    }
+
+    func detach(
+        navigationController: PhotoViewerNavigationController,
+        navigationBar: UIView
+    ) {
+        if self.navigationController === navigationController {
+            self.navigationController = nil
+        }
+        if self.navigationBar === navigationBar { self.navigationBar = nil }
+    }
+
+    func setVisible(_ visible: Bool, animated: Bool) {
+        self.visible = visible
+        if visible {
+            navigationController?.prepareNavigationBarForReveal()
+        }
+        if !dismissalActive {
+            navigationController?.setFooterVisible(visible, animated: animated)
+        }
+        let changes = { self.apply() }
+        if animated {
+            UIView.animate(withDuration: 0.16, animations: changes)
+        } else {
+            changes()
+        }
+    }
+
+    func setDismissal(active: Bool, progress: CGFloat) {
+        let activeChanged = dismissalActive != active
+        if activeChanged && active {
+            navigationController?.beginInteractiveFooterFade()
+        }
+        dismissalActive = active
+        dismissalProgress = progress
+        apply()
+        if activeChanged && !active {
+            navigationController?.endInteractiveFooterFade(visible: visible)
+        }
+    }
+
+    private func apply() {
+        let progress = min(max(dismissalProgress, 0), 1)
+        let alpha = visible ? 1 - progress : 0
+        let interactive = visible && !dismissalActive
+        navigationBar?.alpha = alpha
+        navigationBar?.isUserInteractionEnabled = interactive
+        if dismissalActive {
+            navigationController?.setInteractiveFooterAlpha(alpha)
+        }
+    }
+}
+
+private final class PhotoViewerNavigationController: UINavigationController {
+    let galleryController: PhotoViewerGalleryController
+    private weak var footerPresentationView: UIView?
+
+    init(galleryController: PhotoViewerGalleryController) {
+        self.galleryController = galleryController
+        super.init(rootViewController: galleryController)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        overrideUserInterfaceStyle = .dark
+        view.backgroundColor = .clear
+        navigationBar.barStyle = .black
+        navigationBar.tintColor = .white
+        navigationBar.isTranslucent = true
+        let navigationAppearance = UINavigationBarAppearance()
+        navigationAppearance.configureWithTransparentBackground()
+        navigationAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
+        if #available(iOS 26.0, *) {
+            navigationAppearance.subtitleTextAttributes = [
+                .foregroundColor: UIColor.white.withAlphaComponent(0.62)
+            ]
+        }
+        navigationBar.standardAppearance = navigationAppearance
+        navigationBar.scrollEdgeAppearance = navigationAppearance
+        navigationBar.compactAppearance = navigationAppearance
+
+        toolbar.barStyle = .black
+        toolbar.tintColor = .white
+        toolbar.isTranslucent = true
+        let toolbarAppearance = UIToolbarAppearance()
+        toolbarAppearance.configureWithTransparentBackground()
+        toolbar.standardAppearance = toolbarAppearance
+        toolbar.compactAppearance = toolbarAppearance
+        for item in galleryController.navigationItem.leftBarButtonItems ?? [] {
+            item.tintColor = .white
+        }
+        for item in galleryController.navigationItem.rightBarButtonItems ?? [] {
+            item.tintColor = .white
+        }
+        for item in galleryController.toolbarItems ?? [] {
+            item.tintColor = .white
+        }
+        setNavigationBarHidden(true, animated: false)
+        setToolbarHidden(true, animated: false)
+    }
+
+    func prepareNavigationBarForReveal() {
+        guard isNavigationBarHidden else { return }
+        navigationBar.alpha = 0
+        setNavigationBarHidden(false, animated: false)
+        view.layoutIfNeeded()
+    }
+
+    func setFooterVisible(_ visible: Bool, animated: Bool) {
+        footerPresentationView?.alpha = 1
+        footerPresentationView?.isUserInteractionEnabled = true
+        footerPresentationView = nil
+        let shouldShow = visible && !(galleryController.toolbarItems?.isEmpty ?? true)
+        guard isToolbarHidden == shouldShow else { return }
+        setToolbarHidden(!shouldShow, animated: animated)
+    }
+
+    func beginInteractiveFooterFade() {
+        view.layoutIfNeeded()
+        footerPresentationView = findFooterPresentationView() ?? toolbar
+        footerPresentationView?.alpha = 1
+        footerPresentationView?.isUserInteractionEnabled = false
+    }
+
+    func setInteractiveFooterAlpha(_ alpha: CGFloat) {
+        guard let footerPresentationView else { return }
+        footerPresentationView.alpha = min(max(alpha, 0), 1)
+    }
+
+    func endInteractiveFooterFade(visible: Bool) {
+        let shouldShow = visible && !(galleryController.toolbarItems?.isEmpty ?? true)
+        footerPresentationView?.alpha = shouldShow ? 1 : 0
+        footerPresentationView?.isUserInteractionEnabled = shouldShow
+        if !shouldShow {
+            setToolbarHidden(true, animated: false)
+            footerPresentationView?.alpha = 1
+        }
+        footerPresentationView = nil
+    }
+
+    private func findFooterPresentationView() -> UIView? {
+        // Liquid Glass renders a UINavigationController toolbar in a sibling
+        // presentation container. Resolve that rendered container by geometry
+        // so interactive opacity follows the gesture without naming private
+        // UIKit classes or replacing the system toolbar.
+        let footerBand = CGRect(
+            x: view.bounds.minX,
+            y: view.bounds.maxY - 140,
+            width: view.bounds.width,
+            height: 140
+        )
+        var best: (view: UIView, score: Int)?
+
+        for candidate in view.subviews {
+            guard candidate !== navigationBar,
+                  candidate !== toolbar,
+                  !galleryController.view.isDescendant(of: candidate),
+                  !candidate.isHidden,
+                  candidate.alpha > 0.01
+            else { continue }
+
+            let score = footerPresentationScore(in: candidate, footerBand: footerBand)
+            if score > (best?.score ?? 0) {
+                best = (candidate, score)
+            }
+        }
+        return best?.view
+    }
+
+    private func footerPresentationScore(in root: UIView, footerBand: CGRect) -> Int {
+        var score = 0
+        var stack = [root]
+        while let candidate = stack.popLast() {
+            stack.append(contentsOf: candidate.subviews)
+            guard candidate !== root,
+                  !candidate.isHidden,
+                  candidate.alpha > 0.01
+            else { continue }
+            let frame = view.convert(candidate.bounds, from: candidate)
+            guard frame.intersects(footerBand),
+                  frame.width >= 24,
+                  frame.height >= 24,
+                  frame.height <= 80
+            else { continue }
+            score += candidate.subviews.isEmpty ? 2 : 1
+        }
+        return score
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+}
+
+private final class PhotoViewerGalleryController: UIViewController {
+    let galleryView = PhotoViewerGalleryView()
+    var onDismissRequested: (() -> Void)?
+
+    private let titleSubtitleView = PhotoViewerTitleSubtitleView()
+    private lazy var glassTitleButton: UIButton = {
+        let button = UIButton(type: .custom)
+        if #available(iOS 26.0, *) {
+            var configuration = UIButton.Configuration.glass()
+            configuration.buttonSize = .medium
+            configuration.titleAlignment = .center
+            configuration.titleLineBreakMode = .byTruncatingMiddle
+            configuration.subtitleLineBreakMode = .byTruncatingMiddle
+            configuration.baseForegroundColor = .white
+            button.configuration = configuration
+        }
+        button.isUserInteractionEnabled = false
+        button.isAccessibilityElement = true
+        button.accessibilityTraits = .header
+        button.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        return button
+    }()
+    private lazy var closeItem = UIBarButtonItem(
+        image: UIImage(systemName: "chevron.backward"),
+        style: .plain,
+        target: self,
+        action: #selector(closeViewer)
+    )
+    private lazy var moreItem = UIBarButtonItem(
+        image: UIImage(systemName: "ellipsis"),
+        style: .plain,
+        target: nil,
+        action: nil
+    )
+    private lazy var shareItem = UIBarButtonItem(
+        image: UIImage(systemName: "square.and.arrow.up"),
+        style: .plain,
+        target: self,
+        action: #selector(sharePhoto)
+    )
+    private lazy var openItem = UIBarButtonItem(
+        image: UIImage(systemName: "safari"),
+        style: .plain,
+        target: self,
+        action: #selector(openExternalURL)
+    )
+    private var shareURL: URL?
+    private var externalURL: URL?
+    private var externalActionTitle = "Open Original"
+    private var externalActionSystemImage = "safari"
+
+    override func loadView() {
+        view = galleryView
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        edgesForExtendedLayout = .all
+        extendedLayoutIncludesOpaqueBars = true
+        [closeItem, moreItem, shareItem, openItem].forEach {
+            $0.tintColor = .white
+        }
+        closeItem.accessibilityLabel = "Close photos"
+        moreItem.accessibilityLabel = "More photo actions"
+        shareItem.accessibilityLabel = "Share photo"
+        openItem.accessibilityLabel = "Open original"
+    }
+
+    func updateBars(
+        title: String,
+        headerStyle: PhotoViewerHeaderStyle,
+        controls: PhotoViewerControls,
+        selection: Int,
+        imageCount: Int,
+        shareURL: URL?,
+        externalURL: URL?,
+        externalActionTitle: String,
+        externalActionSystemImage: String
+    ) {
+        self.shareURL = shareURL
+        self.externalURL = externalURL
+        self.externalActionTitle = externalActionTitle
+        self.externalActionSystemImage = externalActionSystemImage
+        let currentPosition = imageCount == 0 ? 0 : selection + 1
+        let position = "Photo \(currentPosition) of \(imageCount)"
+        updateNavigationItems(controls: controls)
+        if controls.showsHeader {
+            updateHeader(title: title, subtitle: position, style: headerStyle)
+        } else {
+            navigationItem.title = nil
+            if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
+            navigationItem.titleView = nil
+        }
+        galleryView.setPositionLabel(
+            text: "\(currentPosition) of \(imageCount)",
+            accessibilityLabel: position,
+            visible: controls.showsPositionLabel
+        )
+        openItem.accessibilityLabel = externalActionTitle
+        updateToolbarItems(controls: controls)
+        updateMoreMenu(controls: controls)
+    }
+
+    private func updateNavigationItems(controls: PhotoViewerControls) {
+        if let name = controls.closeSystemImage, let image = UIImage(systemName: name) {
+            closeItem.image = image
+            navigationItem.leftBarButtonItem = closeItem
+        } else {
+            navigationItem.leftBarButtonItem = nil
+        }
+
+        if let name = controls.moreSystemImage, let image = UIImage(systemName: name) {
+            moreItem.image = image
+            navigationItem.rightBarButtonItem = moreItem
+        } else {
+            navigationItem.rightBarButtonItem = nil
+        }
+    }
+
+    private func updateHeader(
+        title: String,
+        subtitle: String,
+        style: PhotoViewerHeaderStyle
+    ) {
+        if #available(iOS 26.0, *) {
+            switch style {
+            case .photos:
+                navigationItem.title = nil
+                navigationItem.subtitle = nil
+                navigationItem.titleView = glassTitleButton
+
+                var configuration = glassTitleButton.configuration ?? .glass()
+                configuration.title = title
+                configuration.subtitle = subtitle
+                glassTitleButton.configuration = configuration
+                glassTitleButton.accessibilityLabel = "\(title), \(subtitle)"
+            case .system:
+                navigationItem.titleView = nil
+                navigationItem.title = title
+                navigationItem.subtitle = subtitle
+            }
+        } else {
+            navigationItem.title = nil
+            navigationItem.titleView = titleSubtitleView
+            titleSubtitleView.update(title: title, subtitle: subtitle)
+        }
+    }
+
+    @objc private func closeViewer() {
+        onDismissRequested?()
+    }
+
+    @objc private func sharePhoto() {
+        guard let shareURL else { return }
+        let activityController = UIActivityViewController(
+            activityItems: [shareURL],
+            applicationActivities: nil
+        )
+        activityController.popoverPresentationController?.barButtonItem = shareItem
+        present(activityController, animated: true)
+    }
+
+    @objc private func openExternalURL() {
+        guard let externalURL else { return }
+        UIApplication.shared.open(externalURL)
+    }
+
+    private func updateToolbarItems(controls: PhotoViewerControls) {
+        var items: [UIBarButtonItem] = []
+        let shareImage = controls.shareSystemImage.flatMap { UIImage(systemName: $0) }
+        let externalImage = controls.externalSystemImage.flatMap { UIImage(systemName: $0) }
+        if shareURL != nil, let shareImage {
+            shareItem.image = shareImage
+            items.append(shareItem)
+        }
+        if externalURL != nil, externalImage != nil {
+            items.append(UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil))
+        }
+        if externalURL != nil, let externalImage {
+            openItem.image = externalImage
+            items.append(openItem)
+        }
+        setToolbarItems(items, animated: false)
+    }
+
+    private func updateMoreMenu(controls: PhotoViewerControls) {
+        var actions: [UIMenuElement] = []
+        if shareURL != nil, let name = controls.shareSystemImage {
+            actions.append(
+                UIAction(title: "Share Photo", image: UIImage(systemName: name)) { [weak self] _ in
+                    self?.sharePhoto()
+                }
+            )
+        }
+        if externalURL != nil, let name = controls.externalSystemImage {
+            actions.append(
+                UIAction(
+                    title: externalActionTitle,
+                    image: UIImage(systemName: name)
+                ) { [weak self] _ in
+                    self?.openExternalURL()
+                }
+            )
+        }
+        moreItem.menu = actions.isEmpty ? nil : UIMenu(children: actions)
+        moreItem.isHidden = actions.isEmpty
+        if actions.isEmpty {
+            navigationItem.rightBarButtonItem = nil
+        }
+    }
+}
+
+private final class PhotoViewerTitleSubtitleView: UIView {
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+    private lazy var stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 1
+        stack.isUserInteractionEnabled = false
+        titleLabel.font = .preferredFont(forTextStyle: .subheadline)
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textColor = .white
+        titleLabel.textAlignment = .center
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.font = .preferredFont(forTextStyle: .caption2)
+        subtitleLabel.adjustsFontForContentSizeCategory = true
+        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.textAlignment = .center
+
+        addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 250)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(title: String, subtitle: String) {
+        titleLabel.text = title
+        subtitleLabel.text = subtitle
+        accessibilityLabel = "\(title), \(subtitle)"
+        invalidateIntrinsicContentSize()
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        return CGSize(width: min(250, size.width), height: size.height)
+    }
+}
+
+@MainActor
+private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var onSelectionChanged: ((Int) -> Void)?
+    var onEntranceCompleted: (() -> Void)?
+    var onSingleTap: (() -> Void)?
+    var onDismissalInteractionChanged: ((Bool) -> Void)?
+    var onDismissed: (() -> Void)?
+
+    private let backdropView = UIView()
+    private let pagingScrollView = UIScrollView()
+    private let scrubber = PhotoViewerFilmstripView()
+    private let positionLabel: UILabel = {
+        let label = UILabel()
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .white
+        label.textAlignment = .center
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = true
+        label.accessibilityTraits = .staticText
+        label.alpha = 0
+        return label
+    }()
+    private var pages: [Int: PhotoViewerPageView] = [:]
+    private var loadTasks: [Int: Task<Void, Never>] = [:]
+    private var images: [URL] = []
+    private var selectedIndex = 0
+    private var sourceFrame: CGRect?
+    private var chromeVisible = true
+    private var reduceMotion = false
+    private var lastDismissRequest = 0
+    private var entranceStarted = false
+    private var entranceCompleted = false
+    private var isDismissing = false
+    private var isLayingOut = false
+    private var scrubberIsDriving = false
+    private var pendingPageIndex: Int?
+    private var pagerDragOriginIndex: Int?
+    private var currentAnimator: UIViewPropertyAnimator?
+    private var transitionImageView: UIImageView?
+    private weak var chromeBridge: PhotoViewerChromeBridge?
+    private var initialDismissCenter = CGPoint.zero
+    private var initialDismissTouch = CGPoint.zero
+    private var dismissalTranslation = CGPoint.zero
+    private var positionLabelEnabled = false
+    private var positionLabelDismissalProgress: CGFloat = 0
+    private let interpageSpacing: CGFloat = 10
+
+    private lazy var dismissalPan: UIPanGestureRecognizer = {
+        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handleDismissalPan(_:)))
+        recognizer.delegate = self
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.cancelsTouchesInView = false
+        return recognizer
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+
+        backdropView.backgroundColor = .black
+        backdropView.alpha = 0
+        addSubview(backdropView)
+
+        pagingScrollView.delegate = self
+        pagingScrollView.backgroundColor = .clear
+        pagingScrollView.showsHorizontalScrollIndicator = false
+        pagingScrollView.showsVerticalScrollIndicator = false
+        pagingScrollView.decelerationRate = .fast
+        pagingScrollView.isDirectionalLockEnabled = true
+        pagingScrollView.alwaysBounceHorizontal = true
+        pagingScrollView.contentInsetAdjustmentBehavior = .never
+        addSubview(pagingScrollView)
+
+        scrubber.alpha = 0
+        scrubber.onSelectionChanged = { [weak self] index in
+            self?.selectFromScrubber(index)
+        }
+        addSubview(scrubber)
+        addSubview(positionLabel)
+        addGestureRecognizer(dismissalPan)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        setNeedsLayout()
+        layoutIfNeeded()
+        startEntranceIfPossible()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        isLayingOut = true
+        backdropView.frame = bounds
+        pagingScrollView.frame = bounds
+        let stride = pageStride
+        for (index, page) in pages {
+            page.frame = CGRect(x: CGFloat(index) * stride, y: 0, width: bounds.width, height: bounds.height)
+        }
+        pagingScrollView.contentSize = CGSize(
+            width: max(bounds.width, CGFloat(images.count) * stride - interpageSpacing),
+            height: bounds.height
+        )
+        if !pagingScrollView.isDragging && !pagingScrollView.isDecelerating && !scrubberIsDriving {
+            pagingScrollView.contentOffset = CGPoint(x: CGFloat(selectedIndex) * stride, y: 0)
+        }
+        let deviceBottomInset = max(window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom, 12)
+        let footerControlHeight: CGFloat
+        let footerSafeAreaOverlap: CGFloat
+        let filmstripGap: CGFloat
+        if #available(iOS 26.0, *) {
+            footerControlHeight = 48
+            footerSafeAreaOverlap = 6
+            filmstripGap = 12
+        } else {
+            footerControlHeight = 44
+            footerSafeAreaOverlap = 0
+            filmstripGap = 8
+        }
+        let scrubberBottom = deviceBottomInset
+            + footerControlHeight
+            - footerSafeAreaOverlap
+            + filmstripGap
+        scrubber.frame = CGRect(x: 0, y: bounds.height - scrubberBottom - 30, width: bounds.width, height: 30)
+        positionLabel.frame = CGRect(
+            x: 0,
+            y: scrubber.frame.maxY + 10,
+            width: bounds.width,
+            height: 20
+        )
+        isLayingOut = false
+        startEntranceIfPossible()
+    }
+
+    func setPositionLabel(text: String, accessibilityLabel: String, visible: Bool) {
+        positionLabel.text = text
+        positionLabel.accessibilityLabel = accessibilityLabel
+        positionLabelEnabled = visible
+        updatePositionLabelAlpha(animated: false)
+    }
+
+    func configure(
+        images: [URL],
+        selection: Int,
+        sourceFrame: CGRect?,
+        chromeVisible: Bool,
+        dismissRequest: Int,
+        reduceMotion: Bool,
+        chromeBridge: PhotoViewerChromeBridge
+    ) {
+        self.sourceFrame = sourceFrame
+        self.chromeVisible = chromeVisible
+        self.reduceMotion = reduceMotion
+        self.chromeBridge = chromeBridge
+
+        if self.images != images {
+            rebuildPages(images: images, selection: selection)
+        } else if images.indices.contains(selection), selection != selectedIndex, !pagingScrollView.isDragging {
+            setSelectedIndex(selection, animated: entranceCompleted, notify: false)
+        }
+
+        scrubber.setChromeVisible(
+            entranceCompleted && chromeVisible && !currentPageIsZoomed && !isDismissing,
+            animated: entranceCompleted
+        )
+        updatePositionLabelAlpha(animated: entranceCompleted)
+
+        if dismissRequest != lastDismissRequest {
+            lastDismissRequest = dismissRequest
+            beginProgrammaticDismissal()
+        }
+    }
+
+    func prepareForRemoval() {
+        currentAnimator?.stopAnimation(true)
+        currentAnimator = nil
+        loadTasks.values.forEach { $0.cancel() }
+        loadTasks.removeAll()
+        scrubber.prepareForRemoval()
+    }
+
+    private var pageStride: CGFloat { bounds.width + interpageSpacing }
+
+    private var currentPage: PhotoViewerPageView? {
+        pages[selectedIndex]
+    }
+
+    private var currentPageIsZoomed: Bool {
+        (currentPage?.zoomView.zoomScale ?? 1) > 1.01
+    }
+
+    private func rebuildPages(images: [URL], selection: Int) {
+        loadTasks.values.forEach { $0.cancel() }
+        loadTasks.removeAll()
+        pages.values.forEach { $0.removeFromSuperview() }
+        pages.removeAll()
+        self.images = images
+        selectedIndex = min(max(selection, 0), max(images.count - 1, 0))
+        entranceStarted = false
+        entranceCompleted = false
+
+        for index in images.indices {
+            let page = PhotoViewerPageView()
+            page.zoomView.onZoomChange = { [weak self, weak page] zoomed in
+                guard let self, self.pages[self.selectedIndex] === page else { return }
+                self.pagingScrollView.isScrollEnabled = !zoomed
+                self.scrubber.setChromeVisible(self.chromeVisible && !zoomed && !self.isDismissing, animated: true)
+                self.updatePositionLabelAlpha(animated: true)
+            }
+            page.zoomView.onSingleTap = { [weak self] in self?.onSingleTap?() }
+            page.accessibilityElementsHidden = index != selectedIndex
+            pagingScrollView.addSubview(page)
+            pages[index] = page
+        }
+
+        scrubber.setImages(images, selectedIndex: selectedIndex)
+        setNeedsLayout()
+        layoutIfNeeded()
+        loadImages(around: selectedIndex)
+    }
+
+    private func loadImages(around index: Int) {
+        guard !images.isEmpty else { return }
+        for candidate in max(0, index - 1)...min(images.count - 1, index + 1) {
+            loadImage(at: candidate)
+        }
+    }
+
+    private func loadImage(at index: Int) {
+        guard images.indices.contains(index),
+              let page = pages[index],
+              page.image == nil,
+              loadTasks[index] == nil
+        else { return }
+
+        let url = images[index]
+        if let cached = PhotoImmediateCache.shared.photo(for: url) {
+            page.setImage(UIImage(cgImage: cached.image))
+            startEntranceIfPossible()
+            return
+        }
+
+        loadTasks[index] = Task { [weak self, weak page] in
+            defer { self?.loadTasks[index] = nil }
+            guard let photo = try? await PhotoLoader.load(url), !Task.isCancelled else { return }
+            page?.setImage(UIImage(cgImage: photo.image))
+            self?.startEntranceIfPossible()
+        }
+    }
+
+    private func startEntranceIfPossible() {
+        guard !entranceStarted,
+              window != nil,
+              bounds.width > 1,
+              bounds.height > 1,
+              let page = currentPage,
+              let image = page.image
+        else { return }
+
+        entranceStarted = true
+        layoutIfNeeded()
+        let destination = aspectFitRect(for: image.size, in: bounds)
+        let start = convertedSourceFrame() ?? destination
+        let snapshot = UIImageView(image: image)
+        snapshot.contentMode = .scaleAspectFit
+        snapshot.clipsToBounds = true
+        snapshot.frame = start
+        snapshot.layer.cornerCurve = .continuous
+        snapshot.layer.cornerRadius = sourceFrame == nil ? 0 : 8
+        insertSubview(snapshot, aboveSubview: pagingScrollView)
+        transitionImageView = snapshot
+        page.alpha = 0
+
+        if reduceMotion {
+            snapshot.frame = destination
+            backdropView.alpha = 1
+            completeEntrance(page: page, snapshot: snapshot)
+            return
+        }
+
+        let animator = UIViewPropertyAnimator(duration: 0.30, dampingRatio: 1) {
+            self.backdropView.alpha = 1
+            snapshot.frame = destination
+            snapshot.layer.cornerRadius = 0
+        }
+        currentAnimator = animator
+        animator.addCompletion { [weak self, weak page, weak snapshot] _ in
+            guard let self, let page, let snapshot else { return }
+            self.completeEntrance(page: page, snapshot: snapshot)
+        }
+        animator.startAnimation()
+    }
+
+    private func completeEntrance(page: PhotoViewerPageView, snapshot: UIImageView) {
+        page.alpha = 1
+        snapshot.removeFromSuperview()
+        transitionImageView = nil
+        currentAnimator = nil
+        entranceCompleted = true
+        scrubber.setChromeVisible(chromeVisible && !currentPageIsZoomed, animated: !reduceMotion)
+        updatePositionLabelAlpha(animated: !reduceMotion)
+        onEntranceCompleted?()
+    }
+
+    private func updatePositionLabelAlpha(animated: Bool) {
+        let isVisible = entranceCompleted
+            && chromeVisible
+            && positionLabelEnabled
+            && !currentPageIsZoomed
+        let progress = min(max(positionLabelDismissalProgress, 0), 1)
+        let targetAlpha: CGFloat = isVisible ? 1 - progress : 0
+        positionLabel.accessibilityElementsHidden = targetAlpha <= 0.01
+        let changes = { self.positionLabel.alpha = targetAlpha }
+        if animated {
+            UIView.animate(withDuration: 0.16, animations: changes)
+        } else {
+            changes()
+        }
+    }
+
+    private func convertedSourceFrame() -> CGRect? {
+        guard let sourceFrame, let window else { return nil }
+        let windowRect = window.convert(sourceFrame, from: nil)
+        let localRect = convert(windowRect, from: window)
+        guard localRect.width > 1, localRect.height > 1,
+              localRect.intersects(bounds.insetBy(dx: -bounds.width, dy: -bounds.height))
+        else { return nil }
+        return localRect
+    }
+
+    private func aspectFitRect(for imageSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return bounds }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        return CGRect(
+            x: bounds.midX - size.width / 2,
+            y: bounds.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    private func setSelectedIndex(_ index: Int, animated: Bool, notify: Bool) {
+        guard images.indices.contains(index) else { return }
+        let previous = selectedIndex
+        selectedIndex = index
+        updatePageAccessibility()
+        pages[previous]?.zoomView.resetZoom(animated: false)
+        pagingScrollView.isScrollEnabled = true
+        loadImages(around: index)
+        let offset = CGPoint(x: CGFloat(index) * pageStride, y: 0)
+        pagingScrollView.setContentOffset(offset, animated: animated)
+        scrubber.setSelectedIndex(index, animated: animated)
+        if notify, previous != index { onSelectionChanged?(index) }
+    }
+
+    private func selectFromScrubber(_ index: Int) {
+        guard index != selectedIndex else { return }
+        scrubberIsDriving = true
+        let previous = selectedIndex
+        selectedIndex = index
+        updatePageAccessibility()
+        pages[previous]?.zoomView.resetZoom(animated: false)
+        pagingScrollView.isScrollEnabled = true
+        loadImages(around: index)
+        pagingScrollView.contentOffset = CGPoint(x: CGFloat(index) * pageStride, y: 0)
+        scrubberIsDriving = false
+        onSelectionChanged?(index)
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard scrollView === pagingScrollView else { return }
+        pendingPageIndex = nil
+        pagerDragOriginIndex = selectedIndex
+        scrubber.beginPagerMovement(at: CGFloat(selectedIndex))
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === pagingScrollView,
+              !isLayingOut,
+              !scrubberIsDriving,
+              scrollView.isDragging || pendingPageIndex != nil,
+              pageStride > 0
+        else { return }
+        let progress = max(0, min(CGFloat(max(images.count - 1, 0)), scrollView.contentOffset.x / pageStride))
+        scrubber.updatePagerProgress(progress)
+        let focusedIndex = Int(progress.rounded())
+        loadImages(around: focusedIndex)
+        commitVisiblePage(focusedIndex)
+        if !scrollView.isDragging,
+           let pendingPageIndex,
+           abs(scrollView.contentOffset.x - CGFloat(pendingPageIndex) * pageStride) < 12 {
+            finishPagerMovement(at: pendingPageIndex)
+        }
+    }
+
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard scrollView === pagingScrollView, pageStride > 0 else { return }
+        let origin = pagerDragOriginIndex ?? selectedIndex
+        var target = Int((targetContentOffset.pointee.x / pageStride).rounded())
+        if abs(velocity.x) > 0.35 {
+            target = velocity.x > 0 ? origin + 1 : origin - 1
+        }
+        target = min(max(target, origin - 1), origin + 1)
+        target = min(max(target, 0), max(images.count - 1, 0))
+        pendingPageIndex = target
+        targetContentOffset.pointee.x = CGFloat(target) * pageStride
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard scrollView === pagingScrollView, !decelerate else { return }
+        let target = pendingPageIndex ?? Int((scrollView.contentOffset.x / pageStride).rounded())
+        let targetOffset = CGPoint(x: CGFloat(target) * pageStride, y: 0)
+        guard abs(scrollView.contentOffset.x - targetOffset.x) > 0.5 else {
+            finishPagerMovement(at: target)
+            return
+        }
+        if reduceMotion {
+            scrollView.contentOffset = targetOffset
+            finishPagerMovement(at: target)
+        } else {
+            scrollView.setContentOffset(targetOffset, animated: true)
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard scrollView === pagingScrollView else { return }
+        finishPagerMovement(at: pendingPageIndex)
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === pagingScrollView else { return }
+        finishPagerMovement()
+    }
+
+    private func finishPagerMovement(at targetIndex: Int? = nil) {
+        guard pageStride > 0 else { return }
+        let index = min(
+            max(targetIndex ?? Int((pagingScrollView.contentOffset.x / pageStride).rounded()), 0),
+            max(images.count - 1, 0)
+        )
+        let hadPendingTarget = pendingPageIndex != nil
+        pendingPageIndex = nil
+        pagerDragOriginIndex = nil
+        commitVisiblePage(index)
+        scrubber.endPagerMovement(selectedIndex: index)
+        if !hadPendingTarget { pagingScrollView.contentOffset.x = CGFloat(index) * pageStride }
+    }
+
+    private func commitVisiblePage(_ index: Int) {
+        guard images.indices.contains(index) else { return }
+        guard index != selectedIndex else { return }
+        let previous = selectedIndex
+        selectedIndex = index
+        updatePageAccessibility()
+        pages[previous]?.zoomView.resetZoom(animated: false)
+        loadImages(around: index)
+        onSelectionChanged?(index)
+    }
+
+    private func updatePageAccessibility() {
+        for (index, page) in pages {
+            page.accessibilityElementsHidden = index != selectedIndex
+        }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === dismissalPan,
+              entranceCompleted,
+              !isDismissing,
+              !currentPageIsZoomed,
+              let pan = gestureRecognizer as? UIPanGestureRecognizer
+        else { return false }
+        let velocity = pan.velocity(in: self)
+        return abs(velocity.y) > 10 && abs(velocity.y) > abs(velocity.x) * 1.12
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        gestureRecognizer === dismissalPan
+    }
+
+    @objc private func handleDismissalPan(_ recognizer: UIPanGestureRecognizer) {
+        guard let page = currentPage else { return }
+        let translation = recognizer.translation(in: self)
+        let velocity = recognizer.velocity(in: self)
+
+        switch recognizer.state {
+        case .began:
+            currentAnimator?.stopAnimation(true)
+            currentAnimator = nil
+            initialDismissCenter = page.center
+            initialDismissTouch = recognizer.location(in: page)
+            dismissalTranslation = .zero
+            onDismissalInteractionChanged?(true)
+            chromeBridge?.setDismissal(active: true, progress: 0)
+            scrubber.setDismissalProgress(0)
+            positionLabelDismissalProgress = 0
+            updatePositionLabelAlpha(animated: false)
+        case .changed:
+            dismissalTranslation = translation
+            applyDismissalTransform(to: page, translation: translation)
+        case .ended:
+            finishInteractiveDismissal(page: page, translation: translation, velocity: velocity, cancelled: false)
+        case .cancelled, .failed:
+            finishInteractiveDismissal(page: page, translation: translation, velocity: velocity, cancelled: true)
+        default:
+            break
+        }
+    }
+
+    private func applyDismissalTransform(to page: UIView, translation: CGPoint) {
+        let horizontal = resisted(translation.x, distance: 100)
+        let vertical = translation.y >= 0 ? translation.y : resisted(translation.y, distance: 100)
+        let downwardDistance = max(vertical, 0)
+        let cosineScale = cos(atan(downwardDistance / 200))
+        let scale = 1 + (cosineScale - 1) * 0.5
+        let center = CGPoint(x: page.bounds.midX, y: page.bounds.midY)
+        let pivotShift = CGPoint(
+            x: (1 - scale) * (initialDismissTouch.x - center.x),
+            y: (1 - scale) * (initialDismissTouch.y - center.y)
+        )
+        page.transform = CGAffineTransform(scaleX: scale, y: scale)
+        page.center = CGPoint(
+            x: initialDismissCenter.x + horizontal + pivotShift.x,
+            y: initialDismissCenter.y + vertical + pivotShift.y
+        )
+        let progress = downwardDistance / 400
+        backdropView.alpha = 1 - min(progress, 1) * 0.82
+        chromeBridge?.setDismissal(active: true, progress: progress)
+        scrubber.setDismissalProgress(progress)
+        positionLabelDismissalProgress = progress
+        updatePositionLabelAlpha(animated: false)
+    }
+
+    private func resisted(_ value: CGFloat, distance: CGFloat) -> CGFloat {
+        guard value != 0 else { return 0 }
+        return value.sign == .minus
+            ? -distance * log(1 + abs(value) / distance)
+            : distance * log(1 + abs(value) / distance)
+    }
+
+    private func finishInteractiveDismissal(
+        page: PhotoViewerPageView,
+        translation: CGPoint,
+        velocity: CGPoint,
+        cancelled: Bool
+    ) {
+        let sameDirection = translation.y == 0 || velocity.y == 0 || translation.y.sign == velocity.y.sign
+        let shouldFinish = !cancelled && sameDirection && (
+            abs(translation.y) > 72 || abs(velocity.y) > 520
+        )
+        if shouldFinish {
+            completeDismissal(from: page)
+        } else {
+            let animator = UIViewPropertyAnimator(duration: reduceMotion ? 0.01 : 0.30, dampingRatio: 1) {
+                page.transform = .identity
+                page.center = self.initialDismissCenter
+                self.backdropView.alpha = 1
+                self.chromeBridge?.setDismissal(active: true, progress: 0)
+                self.scrubber.setDismissalProgress(0)
+                self.positionLabelDismissalProgress = 0
+                self.updatePositionLabelAlpha(animated: false)
+            }
+            currentAnimator = animator
+            animator.addCompletion { [weak self] _ in
+                guard let self else { return }
+                self.currentAnimator = nil
+                self.dismissalTranslation = .zero
+                self.scrubber.setChromeVisible(self.chromeVisible && !self.currentPageIsZoomed, animated: true)
+                self.chromeBridge?.setDismissal(active: false, progress: 0)
+                self.onDismissalInteractionChanged?(false)
+            }
+            animator.startAnimation()
+        }
+    }
+
+    private func beginProgrammaticDismissal() {
+        guard entranceCompleted, !isDismissing, let page = currentPage else { return }
+        onDismissalInteractionChanged?(true)
+        chromeBridge?.setDismissal(active: true, progress: 0)
+        scrubber.setDismissalProgress(0)
+        positionLabelDismissalProgress = 0
+        updatePositionLabelAlpha(animated: false)
+        completeDismissal(from: page)
+    }
+
+    private func completeDismissal(from page: PhotoViewerPageView) {
+        guard !isDismissing, let image = page.image else {
+            onDismissed?()
+            return
+        }
+        isDismissing = true
+        let startFrame = page.zoomView.displayedImageFrame(in: self)
+        let targetFrame = convertedSourceFrame() ?? startFrame.offsetBy(dx: 0, dy: bounds.height * 0.25)
+        let snapshot = UIImageView(image: image)
+        snapshot.contentMode = .scaleAspectFit
+        snapshot.clipsToBounds = true
+        snapshot.frame = startFrame
+        snapshot.layer.cornerCurve = .continuous
+        insertSubview(snapshot, aboveSubview: pagingScrollView)
+        transitionImageView = snapshot
+        page.alpha = 0
+
+        let duration: TimeInterval
+        if reduceMotion {
+            duration = 0.01
+        } else {
+            let velocityFactor = min(abs(dismissalTranslation.y) / 1_000, 1)
+            duration = 0.30 - 0.08 * velocityFactor
+        }
+        let animator = UIViewPropertyAnimator(duration: duration, dampingRatio: 1) {
+            snapshot.frame = targetFrame
+            snapshot.layer.cornerRadius = self.sourceFrame == nil ? 0 : 8
+            snapshot.alpha = 0
+            self.backdropView.alpha = 0
+            self.chromeBridge?.setDismissal(active: true, progress: 1)
+            self.scrubber.setDismissalProgress(1)
+            self.positionLabelDismissalProgress = 1
+            self.updatePositionLabelAlpha(animated: false)
+        }
+        currentAnimator = animator
+        animator.addCompletion { [weak self] _ in
+            guard let self else { return }
+            self.currentAnimator = nil
+            self.onDismissed?()
+        }
+        animator.startAnimation()
+    }
+}
+
+@MainActor
+private final class PhotoViewerPageView: UIView {
+    let zoomView = PhotoZoomScrollView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private(set) var image: UIImage?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        zoomView.frame = bounds
+        zoomView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(zoomView)
+        spinner.color = .white
+        spinner.startAnimating()
+        addSubview(spinner)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    func setImage(_ image: UIImage) {
+        self.image = image
+        zoomView.setImage(image)
+        spinner.stopAnimating()
+        spinner.removeFromSuperview()
+    }
+}
+
+@MainActor
+private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
+    var onSelectionChanged: ((Int) -> Void)?
+
+    private let scrollView = UIScrollView()
+    private var buttons: [UIButton] = []
+    private var images: [URL] = []
+    private var thumbnailTasks: [Task<Void, Never>] = []
+    private var itemFrames: [CGRect] = []
+    private var selectedIndex = 0
+    private var pagerProgress: CGFloat?
+    private var isUpdatingOffset = false
+    private var chromeVisible = true
+    private var dismissalProgress: CGFloat = 0
+    private var requestedAlpha: CGFloat?
+    private var layoutAnimator: UIViewPropertyAnimator?
+    private let feedback = UISelectionFeedbackGenerator()
+    private let itemHeight: CGFloat = 30
+    private let movingWidth: CGFloat = 20
+    private let restingWidth: CGFloat = 30
+    private let spacing: CGFloat = 5
+    private let expandedPadding: CGFloat = 9
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        scrollView.delegate = self
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.decelerationRate = .fast
+        scrollView.contentInsetAdjustmentBehavior = .never
+        addSubview(scrollView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scrollView.frame = bounds
+        if let pagerProgress {
+            layoutForPagerProgress(pagerProgress)
+        } else {
+            layoutItems(moving: isMoving, centerProgress: CGFloat(selectedIndex), animated: false)
+        }
+    }
+
+    private var isMoving: Bool {
+        scrollView.isDragging || scrollView.isDecelerating
+    }
+
+    func setImages(_ images: [URL], selectedIndex: Int) {
+        prepareForRemoval()
+        buttons.forEach { $0.removeFromSuperview() }
+        buttons.removeAll()
+        self.images = images
+        self.selectedIndex = min(max(selectedIndex, 0), max(images.count - 1, 0))
+
+        for index in images.indices {
+            let button = UIButton(type: .custom)
+            button.tag = index
+            button.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+            button.clipsToBounds = true
+            button.layer.cornerRadius = 3
+            button.layer.cornerCurve = .continuous
+            button.imageView?.contentMode = .scaleAspectFill
+            button.accessibilityLabel = "Photo \(index + 1) of \(images.count)"
+            button.addTarget(self, action: #selector(thumbnailTapped(_:)), for: .touchUpInside)
+            scrollView.addSubview(button)
+            buttons.append(button)
+            loadThumbnail(at: index, url: images[index])
+        }
+        updateAccessibilitySelection()
+        setNeedsLayout()
+    }
+
+    func prepareForRemoval() {
+        layoutAnimator?.stopAnimation(true)
+        layoutAnimator = nil
+        thumbnailTasks.forEach { $0.cancel() }
+        thumbnailTasks.removeAll()
+    }
+
+    func setChromeVisible(_ visible: Bool, animated: Bool) {
+        chromeVisible = visible
+        let targetAlpha = baseAlpha * dismissalAlpha
+        guard requestedAlpha != targetAlpha else { return }
+        requestedAlpha = targetAlpha
+        let changes = { self.alpha = targetAlpha }
+        if animated {
+            UIView.animate(withDuration: 0.16, animations: changes)
+        } else {
+            changes()
+        }
+    }
+
+    func setDismissalProgress(_ progress: CGFloat) {
+        dismissalProgress = progress
+        requestedAlpha = nil
+        alpha = baseAlpha * dismissalAlpha
+    }
+
+    private var baseAlpha: CGFloat {
+        chromeVisible && images.count > 1 ? 1 : 0
+    }
+
+    private var dismissalAlpha: CGFloat {
+        // Photos routes its masked library scrubber through a separate element-
+        // visibility modifier instead of sharing the general chrome opacity.
+        // It is effectively gone early in an interactive dismissal.
+        1 - min(max(dismissalProgress / 0.35, 0), 1)
+    }
+
+    func setSelectedIndex(_ index: Int, animated: Bool) {
+        guard images.indices.contains(index) else { return }
+        selectedIndex = index
+        updateAccessibilitySelection()
+        layoutItems(moving: false, centerProgress: CGFloat(index), animated: animated)
+    }
+
+    func beginPagerMovement(at progress: CGFloat) {
+        pagerProgress = progress
+        layoutForPagerProgress(progress)
+    }
+
+    func updatePagerProgress(_ progress: CGFloat) {
+        guard !scrollView.isDragging else { return }
+        pagerProgress = progress
+        layoutForPagerProgress(progress)
+    }
+
+    func endPagerMovement(selectedIndex: Int) {
+        pagerProgress = nil
+        self.selectedIndex = selectedIndex
+        updateAccessibilitySelection()
+        layoutItems(moving: false, centerProgress: CGFloat(selectedIndex), animated: false)
+    }
+
+    private func loadThumbnail(at index: Int, url: URL) {
+        let task = Task { [weak self] in
+            let photo = await PhotoCache.shared.cachedPhoto(for: url)
+            let image: CGImage?
+            if let photo {
+                image = photo.image
+            } else {
+                image = try? await ThumbnailCache.shared.thumbnail(for: url).image
+            }
+            guard !Task.isCancelled, let self, self.buttons.indices.contains(index), let image else { return }
+            self.buttons[index].setImage(UIImage(cgImage: image), for: .normal)
+        }
+        thumbnailTasks.append(task)
+    }
+
+    private func frames(moving: Bool, selectedIndex: Int? = nil) -> [CGRect] {
+        guard !buttons.isEmpty else { return [] }
+        let selectedIndex = selectedIndex ?? self.selectedIndex
+        let widths = buttons.indices.map { index in
+            moving || index != selectedIndex ? movingWidth : restingWidth
+        }
+        var result: [CGRect] = []
+        var center = bounds.width / 2
+        for index in buttons.indices {
+            let width = widths[index]
+            if index > 0 {
+                let left = index - 1
+                let extra = !moving && (left == selectedIndex || index == selectedIndex) ? expandedPadding : 0
+                center += widths[left] / 2 + spacing + extra + width / 2
+            }
+            result.append(CGRect(x: center - width / 2, y: 0, width: width, height: itemHeight))
+        }
+        return result
+    }
+
+    private func layoutForPagerProgress(_ progress: CGFloat) {
+        guard bounds.width > 1, !buttons.isEmpty else { return }
+        let clamped = min(max(progress, 0), CGFloat(buttons.count - 1))
+        stopLayoutAnimationAtCurrentState()
+        applyLoupeLayout(progress: clamped)
+
+        let focusedIndex = Int(clamped.rounded())
+        guard focusedIndex != selectedIndex else { return }
+        selectedIndex = focusedIndex
+        updateAccessibilitySelection()
+    }
+
+    private func applyLoupeLayout(progress: CGFloat) {
+        let lower = Int(floor(progress))
+        let upper = min(lower + 1, buttons.count - 1)
+        let fraction = progress - CGFloat(lower)
+        var weights = Array(repeating: CGFloat.zero, count: buttons.count)
+        weights[lower] = upper == lower ? 1 : 1 - fraction
+        weights[upper] += upper == lower ? 0 : fraction
+
+        let widths = weights.map { weight in
+            movingWidth + (restingWidth - movingWidth) * weight
+        }
+        var frames: [CGRect] = []
+        frames.reserveCapacity(buttons.count)
+        var center = bounds.width / 2
+        for index in buttons.indices {
+            let width = widths[index]
+            if index > 0 {
+                let left = index - 1
+                let gap = spacing + expandedPadding * (weights[left] + weights[index])
+                center += widths[left] / 2 + gap + width / 2
+            }
+            frames.append(CGRect(x: center - width / 2, y: 0, width: width, height: itemHeight))
+        }
+        apply(frames: frames, centerProgress: progress)
+    }
+
+    private func layoutItems(
+        moving: Bool,
+        centerProgress: CGFloat,
+        animated: Bool,
+        duration: TimeInterval = 0.22
+    ) {
+        guard bounds.width > 1, !buttons.isEmpty else { return }
+        stopLayoutAnimationAtCurrentState()
+        let newFrames = frames(moving: moving)
+        let changes = { self.apply(frames: newFrames, centerProgress: centerProgress) }
+        if animated {
+            let animator = UIViewPropertyAnimator(duration: duration, dampingRatio: 1, animations: changes)
+            layoutAnimator = animator
+            animator.addCompletion { [weak self, weak animator] _ in
+                guard self?.layoutAnimator === animator else { return }
+                self?.layoutAnimator = nil
+            }
+            animator.startAnimation()
+        } else {
+            changes()
+        }
+    }
+
+    private func stopLayoutAnimationAtCurrentState() {
+        guard let layoutAnimator else { return }
+        let visibleFrames = buttons.map { button in
+            button.layer.presentation()?.frame ?? button.frame
+        }
+        let visibleOffset = scrollView.layer.presentation()?.bounds.origin.x ?? scrollView.contentOffset.x
+        layoutAnimator.stopAnimation(true)
+        self.layoutAnimator = nil
+        itemFrames = visibleFrames
+        isUpdatingOffset = true
+        for (index, button) in buttons.enumerated() {
+            button.frame = visibleFrames[index]
+        }
+        scrollView.contentOffset = CGPoint(x: visibleOffset, y: 0)
+        isUpdatingOffset = false
+    }
+
+    private func apply(frames: [CGRect], centerProgress: CGFloat) {
+        itemFrames = frames
+        let contentWidth = (frames.last?.midX ?? bounds.midX) + bounds.width / 2
+        isUpdatingOffset = true
+        for (index, button) in buttons.enumerated() {
+            button.frame = frames[index]
+        }
+        scrollView.contentSize = CGSize(width: max(bounds.width, contentWidth), height: bounds.height)
+        scrollView.contentOffset = CGPoint(x: offset(for: centerProgress, frames: frames), y: 0)
+        isUpdatingOffset = false
+    }
+
+    private func offset(for progress: CGFloat, frames: [CGRect]) -> CGFloat {
+        guard !frames.isEmpty else { return 0 }
+        let clamped = min(max(progress, 0), CGFloat(frames.count - 1))
+        let lower = Int(floor(clamped))
+        let upper = min(lower + 1, frames.count - 1)
+        let fraction = clamped - CGFloat(lower)
+        let center = frames[lower].midX + (frames[upper].midX - frames[lower].midX) * fraction
+        return max(0, min(center - bounds.width / 2, max(0, scrollView.contentSize.width - bounds.width)))
+    }
+
+    private func nearestIndex(proposedOffset: CGFloat? = nil) -> Int {
+        let visibleCenter = (proposedOffset ?? scrollView.contentOffset.x) + bounds.width / 2
+        return itemFrames.indices.min {
+            abs(itemFrames[$0].midX - visibleCenter) < abs(itemFrames[$1].midX - visibleCenter)
+        } ?? selectedIndex
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pagerProgress = nil
+        feedback.prepare()
+        layoutItems(moving: true, centerProgress: CGFloat(selectedIndex), animated: false)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isUpdatingOffset, scrollView.isDragging || scrollView.isDecelerating else { return }
+        let index = nearestIndex()
+        guard index != selectedIndex else { return }
+        selectedIndex = index
+        updateAccessibilitySelection()
+        feedback.selectionChanged()
+        feedback.prepare()
+        onSelectionChanged?(index)
+    }
+
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        let target = nearestIndex(proposedOffset: targetContentOffset.pointee.x)
+        targetContentOffset.pointee.x = offset(for: CGFloat(target), frames: itemFrames)
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { settleAfterScrolling() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        settleAfterScrolling()
+    }
+
+    private func settleAfterScrolling() {
+        let index = nearestIndex()
+        selectedIndex = index
+        onSelectionChanged?(index)
+        updateAccessibilitySelection()
+        layoutItems(moving: false, centerProgress: CGFloat(index), animated: true)
+    }
+
+    @objc private func thumbnailTapped(_ sender: UIButton) {
+        guard images.indices.contains(sender.tag) else { return }
+        selectedIndex = sender.tag
+        feedback.selectionChanged()
+        onSelectionChanged?(sender.tag)
+        updateAccessibilitySelection()
+        layoutItems(moving: false, centerProgress: CGFloat(sender.tag), animated: true)
+    }
+
+    private func updateAccessibilitySelection() {
+        for (index, button) in buttons.enumerated() {
+            button.accessibilityTraits = index == selectedIndex ? [.button, .selected] : .button
+        }
+    }
+}
+
+private struct DecodedPhoto: @unchecked Sendable {
+    let image: CGImage
+}
+
+private final class PhotoBox {
+    let photo: DecodedPhoto
+
+    init(_ photo: DecodedPhoto) {
+        self.photo = photo
+    }
+}
+
+/// A tiny thread-safe front cache used only to seed the transition's first
+/// rendered frame. The actor below remains the owner of loading and eviction.
+private final class PhotoImmediateCache: @unchecked Sendable {
+    static let shared = PhotoImmediateCache()
+    private let photos = NSCache<NSURL, PhotoBox>()
+
+    private init() {
+        photos.countLimit = 12
+    }
+
+    func photo(for url: URL) -> DecodedPhoto? {
+        photos.object(forKey: url as NSURL)?.photo
+    }
+
+    func insert(_ photo: DecodedPhoto, for url: URL) {
+        photos.setObject(PhotoBox(photo), forKey: url as NSURL)
+    }
+
+    func insertFallback(_ photo: DecodedPhoto, for url: URL) {
+        guard photos.object(forKey: url as NSURL) == nil else { return }
+        insert(photo, for: url)
+    }
+}
+
+private actor PhotoCache {
+    static let shared = PhotoCache()
+    private let capacity = 12
+    private var photos: [URL: DecodedPhoto] = [:]
+    private var order: [URL] = []
+    private var loads: [URL: Task<DecodedPhoto, Error>] = [:]
+
+    func cachedPhoto(for url: URL) -> DecodedPhoto? {
+        guard let photo = photos[url] else { return nil }
+        PhotoImmediateCache.shared.insert(photo, for: url)
+        touch(url)
+        return photo
+    }
+
+    func photo(for url: URL) async throws -> DecodedPhoto {
+        if let photo = photos[url] {
+            PhotoImmediateCache.shared.insert(photo, for: url)
+            touch(url)
+            return photo
+        }
+        if let load = loads[url] {
+            return try await load.value
+        }
+
+        let load = Task { try await PhotoNetwork.load(url) }
+        loads[url] = load
+        do {
+            let photo = try await load.value
+            loads[url] = nil
+            photos[url] = photo
+            PhotoImmediateCache.shared.insert(photo, for: url)
+            touch(url)
+            while order.count > capacity {
+                photos.removeValue(forKey: order.removeFirst())
+            }
+            return photo
+        } catch {
+            loads[url] = nil
+            throw error
+        }
+    }
+
+    private func touch(_ url: URL) {
+        order.removeAll { $0 == url }
+        order.append(url)
+    }
+}
+
+private enum PhotoLoader {
+    static func load(_ url: URL) async throws -> DecodedPhoto {
+        try await PhotoCache.shared.photo(for: url)
+    }
+}
+
+private enum PhotoNetwork {
+    static func load(_ url: URL) async throws -> DecodedPhoto {
+        let (download, response) = try await URLSession.shared.data(from: url)
+        try Task.checkCancellation()
+        guard let response = response as? HTTPURLResponse,
+              (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
+        let decode = Task.detached(priority: .userInitiated) {
+            try PhotoDecoder.decode(download)
+        }
+        defer { decode.cancel() }
+        return try await decode.value
+    }
+}
+
+private enum PhotoDecoder {
+    nonisolated static func decode(
+        _ data: Data,
+        maximumPixelSize: Int = 4_096
+    ) throws -> DecodedPhoto {
+        try Task.checkCancellation()
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else { throw URLError(.cannotDecodeContentData) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        try Task.checkCancellation()
+        return DecodedPhoto(image: image)
+    }
+}
+
+private actor ThumbnailCache {
+    static let shared = ThumbnailCache()
+    private let capacity = 48
+    private var thumbnails: [URL: DecodedPhoto] = [:]
+    private var order: [URL] = []
+    private var loads: [URL: Task<DecodedPhoto, Error>] = [:]
+
+    func thumbnail(for url: URL) async throws -> DecodedPhoto {
+        if let thumbnail = thumbnails[url] {
+            touch(url)
+            return thumbnail
+        }
+        if let load = loads[url] {
+            return try await load.value
+        }
+
+        let load = Task {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            try Task.checkCancellation()
+            guard let response = response as? HTTPURLResponse,
+                  (200..<300).contains(response.statusCode)
+            else { throw URLError(.badServerResponse) }
+            return try PhotoDecoder.decode(data, maximumPixelSize: 240)
+        }
+        loads[url] = load
+        do {
+            let thumbnail = try await load.value
+            loads[url] = nil
+            thumbnails[url] = thumbnail
+            touch(url)
+            while order.count > capacity {
+                thumbnails.removeValue(forKey: order.removeFirst())
+            }
+            return thumbnail
+        } catch {
+            loads[url] = nil
+            throw error
+        }
+    }
+
+    private func touch(_ url: URL) {
+        order.removeAll { $0 == url }
+        order.append(url)
+    }
+}
+
+
+private struct ZoomablePhoto: UIViewRepresentable {
+    let image: CGImage
+    let active: Bool
+    let interactionEnabled: Bool
+    let onZoomChange: (Bool) -> Void
+    let onSingleTap: () -> Void
+
+    func makeUIView(context: Context) -> PhotoZoomScrollView {
+        let view = PhotoZoomScrollView()
+        view.setImage(UIImage(cgImage: image))
+        view.setInteractionEnabled(interactionEnabled)
+        view.onZoomChange = onZoomChange
+        view.onSingleTap = onSingleTap
+        return view
+    }
+
+    func updateUIView(_ view: PhotoZoomScrollView, context: Context) {
+        if view.imageView.image?.cgImage !== image {
+            view.setImage(UIImage(cgImage: image))
+        }
+        view.onZoomChange = onZoomChange
+        view.onSingleTap = onSingleTap
+        view.setInteractionEnabled(interactionEnabled)
+        if !active && view.zoomScale != 1 { view.setZoomScale(1, animated: false) }
+    }
+}
+
+private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
+    let imageView = UIImageView()
+    var onZoomChange: ((Bool) -> Void)?
+    var onSingleTap: (() -> Void)?
+    private var viewport = CGSize.zero
+    private var reportedZoomed = false
+    private var interactionEnabled = true
+
+    init() {
+        super.init(frame: .zero)
+        delegate = self
+        minimumZoomScale = 1
+        maximumZoomScale = 6
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        alwaysBounceHorizontal = true
+        alwaysBounceVertical = true
+        panGestureRecognizer.maximumNumberOfTouches = 1
+        panGestureRecognizer.isEnabled = false
+        imageView.contentMode = .scaleAspectFit
+        addSubview(imageView)
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(singleTapRecognized))
+        singleTap.require(toFail: doubleTap)
+        addGestureRecognizer(singleTap)
+        isAccessibilityElement = true
+        accessibilityLabel = "Photo"
+        accessibilityHint = "Pinch or double-tap to zoom. When zoomed in, drag beyond the image edges. Swipe to change photos when zoomed out."
+        accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Zoom in", target: self, selector: #selector(zoomIn)),
+            UIAccessibilityCustomAction(name: "Reset zoom", target: self, selector: #selector(resetZoomAccessibility))
+        ]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setImage(_ image: UIImage) {
+        guard imageView.image !== image else { return }
+        imageView.image = image
+        viewport = .zero
+        setNeedsLayout()
+    }
+
+    func resetZoom(animated: Bool) {
+        setZoomScale(1, animated: animated)
+    }
+
+    func displayedImageFrame(in view: UIView) -> CGRect {
+        imageView.convert(imageView.bounds, to: view)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != viewport, bounds.width > 0, bounds.height > 0 {
+            viewport = bounds.size
+            setZoomScale(1, animated: false)
+            let imageSize = imageView.image?.size ?? viewport
+            let scale = min(viewport.width / max(imageSize.width, 1), viewport.height / max(imageSize.height, 1))
+            imageView.frame = CGRect(origin: .zero, size: CGSize(width: imageSize.width * scale, height: imageSize.height * scale))
+            contentSize = imageView.bounds.size
+        }
+        updatePanInsets()
+        centerImage()
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        let zoomed = zoomScale > 1.01
+        panGestureRecognizer.isEnabled = interactionEnabled && zoomed
+        updatePanInsets()
+        if reportedZoomed != zoomed {
+            reportedZoomed = zoomed
+            onZoomChange?(zoomed)
+        }
+        centerImage()
+    }
+
+    func setInteractionEnabled(_ enabled: Bool) {
+        guard interactionEnabled != enabled else { return }
+        interactionEnabled = enabled
+        pinchGestureRecognizer?.isEnabled = enabled
+        gestureRecognizers?.forEach { recognizer in
+            if recognizer !== panGestureRecognizer && recognizer !== pinchGestureRecognizer {
+                recognizer.isEnabled = enabled
+            }
+        }
+        if !enabled && zoomScale != 1 {
+            setZoomScale(1, animated: false)
+        }
+        panGestureRecognizer.isEnabled = enabled && zoomScale > 1.01
+    }
+
+    private func updatePanInsets() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let progress = min(max((zoomScale - 1) / 0.5, 0), 1)
+        contentInset = UIEdgeInsets(
+            top: bounds.height * 0.5 * progress,
+            left: bounds.width * 0.5 * progress,
+            bottom: bounds.height * 0.5 * progress,
+            right: bounds.width * 0.5 * progress
+        )
+    }
+
+    private func centerImage() {
+        imageView.center = CGPoint(
+            x: max(contentSize.width, bounds.width) / 2,
+            y: max(contentSize.height, bounds.height) / 2
+        )
+        accessibilityValue = "\(Int(zoomScale * 100)) percent zoom"
+    }
+
+    @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
+        if zoomScale > 1.01 {
+            setZoomScale(1, animated: true)
+        } else {
+            let point = gesture.location(in: imageView)
+            let size = CGSize(width: bounds.width / 3, height: bounds.height / 3)
+            zoom(
+                to: CGRect(
+                    x: point.x - size.width / 2,
+                    y: point.y - size.height / 2,
+                    width: size.width,
+                    height: size.height
+                ),
+                animated: true
+            )
+        }
+    }
+
+    @objc private func singleTapRecognized() {
+        onSingleTap?()
+    }
+
+    @objc private func zoomIn() -> Bool {
+        setZoomScale(3, animated: true)
+        return true
+    }
+
+    @objc private func resetZoomAccessibility() -> Bool {
+        resetZoom(animated: true)
+        return true
+    }
+}
