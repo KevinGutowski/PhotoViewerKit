@@ -1,19 +1,20 @@
 # PhotoViewerKit
 
-A reusable SwiftUI image viewer with the interaction model people expect from
-Apple Photos: matched opening and closing transitions, native paging and zoom,
-an interactive pull-to-dismiss gesture, and a synchronized filmstrip with
-selection haptics.
+A SwiftUI image viewer for iOS with swipe paging, pinch and double-tap zoom,
+interactive dismissal, and a synchronized thumbnail filmstrip.
 
-The package uses only public SwiftUI and UIKit APIs. It does not link or call
-Photos private frameworks. Apple and Photos are trademarks of Apple Inc.; this
-project is independent and is not affiliated with or endorsed by Apple.
+- Swipe between photos or select a thumbnail in the filmstrip.
+- Pull down or pinch inward to dismiss.
+- Animate from a source image into the viewer and back.
+- Customize the header, controls, and SF Symbols.
+- Share a URL or open the original image.
+- Supports VoiceOver, Dynamic Type, and Reduce Motion.
 
 ## Requirements
 
 - iOS 17 or later
-- Xcode 26 or later
 - Swift 6
+- Xcode 26 or later
 
 ## Installation
 
@@ -23,13 +24,21 @@ In Xcode, choose **File → Add Package Dependencies…** and enter:
 https://github.com/KevinGutowski/PhotoViewerKit
 ```
 
-Or add it to `Package.swift`:
+Add the **PhotoViewerKit** library to your app target.
+
+For a Swift package dependency:
 
 ```swift
 .package(
     url: "https://github.com/KevinGutowski/PhotoViewerKit",
     from: "0.1.0"
 )
+```
+
+Add the product to the target that uses the viewer:
+
+```swift
+.product(name: "PhotoViewerKit", package: "PhotoViewerKit")
 ```
 
 ## Basic use
@@ -98,7 +107,7 @@ PhotoViewer(
 
 ## Header styles
 
-The Photos-inspired contained header is the default:
+The default `.photos` style displays the title in a compact glass container:
 
 ```swift
 PhotoViewer(
@@ -121,7 +130,7 @@ PhotoViewer(
 )
 ```
 
-Both styles retain the native back and menu bar items. On systems before iOS
+Both styles support the close button and menu. On systems before iOS
 26, where navigation-item subtitles are unavailable, both use the package's
 compatible two-line title view.
 
@@ -179,59 +188,22 @@ struct MatchedGallery: View {
 ```
 
 If the source image is already decoded, prime the transition cache before
-presenting for a zero-wait first frame:
+presenting for the opening transition:
 
 ```swift
 PhotoViewer.prime(sourceUIImage, for: photos[selection])
 ```
 
-## Behavior
+## Loading and accessibility
 
-- A source snapshot moves into the full-size aspect-fit destination and returns
-  to the currently selected source frame on dismissal.
-- A native `UIScrollView` owns one-page horizontal paging. Page release uses
-  both target offset and velocity and cannot stop between photos.
-- Each photo owns a nested zoom scroll view with pinch, double-tap, bounce, and
-  additional zoomed pan padding so corners can move toward screen center.
-- Pull dismissal tracks only the active image. Navigation chrome remains
-  stationary and fades independently.
-- The filmstrip receives the pager's fractional position continuously. The
-  outgoing and incoming expanded cells, their adjacent gaps, and strip offset
-  interpolate from that same value.
-- Dragging the filmstrip produces selection haptics at photo boundaries. The
-  selected thumbnail widens after the strip settles.
-- Only the selected full-size image and its immediate neighbors are loaded.
-  Duplicate requests share an in-flight task; decoded images and thumbnails
-  use bounded memory caches.
-- VoiceOver exposes the active photo, zoom actions, escape dismissal, every
-  filmstrip item, and the current photo count.
-- Reduce Motion removes the opening transition and settling animations.
-- Navigation and toolbar controls use real UIKit containers and bar items, so
-  their appearance follows the installed iOS release.
+The viewer loads the selected image and its immediate neighbors. Image downloads
+are shared between concurrent requests, and decoded images and thumbnails use
+bounded memory caches.
 
-## Architecture
-
-The implementation intentionally avoids one giant SwiftUI gesture layer:
-
-```text
-SwiftUI presentation and selection binding
-└── UINavigationController (stationary system chrome)
-    └── Gallery surface
-        ├── Horizontal pager
-        │   └── Per-page zoom scroll view
-        ├── Interactive image-only dismissal tracker
-        └── Synchronized filmstrip scroll view
-```
-
-This separation is what keeps horizontal paging, zooming, vertical dismissal,
-and chrome visibility from fighting over the same gesture state.
-
-## Scope
-
-The first release is deliberately URL-backed and iOS-only. It does not include
-a photo grid, Photos-library authorization, editing, video playback, Live
-Photos, persistence, analytics, or a general image-downloading framework.
+VoiceOver exposes the active image, zoom actions, thumbnail selection, and photo
+position. The accessibility escape gesture dismisses the viewer. Reduce Motion
+disables the opening transition, paging parallax, and settling animations.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE).

@@ -5,7 +5,7 @@ import UIKit
 
 /// Selects how the viewer presents its navigation title and photo position.
 public enum PhotoViewerHeaderStyle: Equatable, Sendable {
-    /// A Photos-inspired 44-point Liquid Glass title container.
+    /// A compact, 44-point Liquid Glass title container.
     case photos
 
     /// The navigation bar's standard title and subtitle presentation.
@@ -52,12 +52,10 @@ public struct PhotoViewerControls: Equatable, Sendable {
     )
 }
 
-/// A Photos-inspired, URL-backed image viewer for SwiftUI.
+/// A URL-backed image viewer with paging, zoom, dismissal gestures, and a filmstrip.
 ///
-/// The viewer keeps its navigation chrome, full-size pager, zoom surface,
-/// interactive dismissal, and filmstrip as separate UIKit owners. Present it
-/// above the source view (for example in an overlay or full-screen cover) and
-/// pass the source image's global frame to receive the matched transition.
+/// Present the viewer in an overlay or full-screen cover. Pass the source
+/// image's global frame to animate between the source and the viewer.
 @MainActor
 public struct PhotoViewer: View {
     public let images: [URL]
@@ -137,8 +135,7 @@ public struct PhotoViewer: View {
         }
     }
 
-    /// Seeds the first transition frame when the caller already has the source
-    /// image decoded. This does not retain source-page markup or response data.
+    /// Caches an already decoded source image for the opening transition.
     public static func prime(_ image: UIImage, for url: URL) {
         guard let cgImage = image.cgImage else { return }
         PhotoImmediateCache.shared.insertFallback(
@@ -488,10 +485,8 @@ private final class PhotoViewerNavigationController: UINavigationController {
     }
 
     private func findFooterPresentationView() -> UIView? {
-        // Liquid Glass renders a UINavigationController toolbar in a sibling
-        // presentation container. Resolve that rendered container by geometry
-        // so interactive opacity follows the gesture without naming private
-        // UIKit classes or replacing the system toolbar.
+        // Resolve the toolbar's presentation container by geometry so its
+        // opacity follows the dismissal gesture.
         let footerBand = CGRect(
             x: view.bounds.minX,
             y: view.bounds.maxY - 140,
@@ -802,6 +797,84 @@ private final class PhotoViewerTitleSubtitleView: UIView {
 }
 
 @MainActor
+private final class PhotoViewerDismissalTransition {
+    let snapshot: UIImageView
+    let initialBounds: CGRect
+    let initialCenter: CGPoint
+    private let reduceMotion: Bool
+    private(set) var animator: UIViewPropertyAnimator?
+    private(set) var interactionProgress: CGFloat = 0
+
+    init(snapshot: UIImageView, reduceMotion: Bool) {
+        self.snapshot = snapshot
+        self.reduceMotion = reduceMotion
+        initialBounds = snapshot.bounds
+        initialCenter = snapshot.center
+    }
+
+    func update(interactionProgress: CGFloat) {
+        self.interactionProgress = interactionProgress
+    }
+
+    func resume(
+        bounds: CGRect,
+        center: CGPoint,
+        cornerRadius: CGFloat,
+        alpha: CGFloat,
+        initialVelocity: CGVector = .zero,
+        alongside: @escaping () -> Void,
+        completion: @escaping () -> Void
+    ) -> UIViewPropertyAnimator {
+        let duration = reduceMotion ? 0.01 : 0.30
+        let animator: UIViewPropertyAnimator
+        if !reduceMotion,
+           abs(initialVelocity.dx) > 0.001 || abs(initialVelocity.dy) > 0.001 {
+            let timing = UISpringTimingParameters(
+                dampingRatio: 1,
+                initialVelocity: initialVelocity
+            )
+            animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
+        } else {
+            animator = UIViewPropertyAnimator(duration: duration, dampingRatio: 1)
+        }
+        self.animator = animator
+        animator.addAnimations {
+            self.snapshot.transform = .identity
+            self.snapshot.bounds = bounds
+            self.snapshot.center = center
+            self.snapshot.layer.cornerRadius = cornerRadius
+            self.snapshot.alpha = alpha
+            alongside()
+        }
+        animator.addCompletion { _ in completion() }
+        animator.startAnimation()
+        return animator
+    }
+
+    func stop() {
+        animator?.stopAnimation(true)
+        snapshot.removeFromSuperview()
+    }
+}
+
+@MainActor
+private final class PhotosStylePagingScrollView: UIScrollView {
+    private let verticalSwipeBias: CGFloat = 1 / tan(.pi / 6)
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer {
+            let velocity = panGestureRecognizer.velocity(in: self)
+            let translation = panGestureRecognizer.translation(in: self)
+            let intent = hypot(velocity.x, velocity.y) > 1 ? velocity : translation
+            if abs(intent.y) > abs(intent.x) * verticalSwipeBias {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+}
+
+@MainActor
 private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onSelectionChanged: ((Int) -> Void)?
     var onEntranceCompleted: (() -> Void)?
@@ -810,7 +883,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     var onDismissed: (() -> Void)?
 
     private let backdropView = UIView()
-    private let pagingScrollView = UIScrollView()
+    private let pagingScrollView = PhotosStylePagingScrollView()
     private let scrubber = PhotoViewerFilmstripView()
     private let positionLabel: UILabel = {
         let label = UILabel()
@@ -838,21 +911,43 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     private var isLayingOut = false
     private var scrubberIsDriving = false
     private var pendingPageIndex: Int?
-    private var pagerDragOriginIndex: Int?
+    private weak var interactiveDismissalPage: PhotoViewerPageView?
+    private var dismissalTransition: PhotoViewerDismissalTransition?
+    private var interactiveDismissalTargetOffset: CGPoint?
+    private var interactiveDismissalSettlingIndex: Int?
     private var currentAnimator: UIViewPropertyAnimator?
     private var transitionImageView: UIImageView?
     private weak var chromeBridge: PhotoViewerChromeBridge?
-    private var initialDismissCenter = CGPoint.zero
     private var initialDismissTouch = CGPoint.zero
-    private var dismissalTranslation = CGPoint.zero
+    private var dismissalDirectionIsDown = false
+    private var dismissalDirectionExtremeY: CGFloat = 0
+    private var initialPinchCentroid = CGPoint.zero
+    private var pinchDirectionIsInward = false
+    private var pinchDirectionExtremeScale: CGFloat = 1
     private var positionLabelEnabled = false
     private var positionLabelDismissalProgress: CGFloat = 0
-    private let interpageSpacing: CGFloat = 10
+    private let verticalSwipeBias: CGFloat = 1 / tan(.pi / 6)
+    private var interpageSpacing: CGFloat {
+        traitCollection.userInterfaceIdiom == .pad ? 100 : 40
+    }
 
     private lazy var dismissalPan: UIPanGestureRecognizer = {
-        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handleDismissalPan(_:)))
+        let recognizer = UIPanGestureRecognizer(
+            target: self,
+            action: #selector(handleDismissalPan(_:))
+        )
         recognizer.delegate = self
+        recognizer.cancelsTouchesInView = false
         recognizer.maximumNumberOfTouches = 1
+        return recognizer
+    }()
+
+    private lazy var dismissalPinch: UIPinchGestureRecognizer = {
+        let recognizer = UIPinchGestureRecognizer(
+            target: self,
+            action: #selector(handleDismissalPinch(_:))
+        )
+        recognizer.delegate = self
         recognizer.cancelsTouchesInView = false
         return recognizer
     }()
@@ -869,6 +964,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         pagingScrollView.backgroundColor = .clear
         pagingScrollView.showsHorizontalScrollIndicator = false
         pagingScrollView.showsVerticalScrollIndicator = false
+        pagingScrollView.isPagingEnabled = true
         pagingScrollView.decelerationRate = .fast
         pagingScrollView.isDirectionalLockEnabled = true
         pagingScrollView.alwaysBounceHorizontal = true
@@ -881,7 +977,8 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         }
         addSubview(scrubber)
         addSubview(positionLabel)
-        addGestureRecognizer(dismissalPan)
+        pagingScrollView.addGestureRecognizer(dismissalPan)
+        pagingScrollView.addGestureRecognizer(dismissalPinch)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -899,16 +996,22 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         guard bounds.width > 0, bounds.height > 0 else { return }
         isLayingOut = true
         backdropView.frame = bounds
-        pagingScrollView.frame = bounds
         let stride = pageStride
+        // Native paging advances by the scroll view's bounds width. Include
+        // the photo gutter in that width, while this view clips to the canvas.
+        pagingScrollView.frame = CGRect(x: 0, y: 0, width: stride, height: bounds.height)
         for (index, page) in pages {
             page.frame = CGRect(x: CGFloat(index) * stride, y: 0, width: bounds.width, height: bounds.height)
         }
         pagingScrollView.contentSize = CGSize(
-            width: max(bounds.width, CGFloat(images.count) * stride - interpageSpacing),
+            width: max(stride, CGFloat(images.count) * stride),
             height: bounds.height
         )
-        if !pagingScrollView.isDragging && !pagingScrollView.isDecelerating && !scrubberIsDriving {
+        if !pagingScrollView.isDragging,
+           !pagingScrollView.isDecelerating,
+           pendingPageIndex == nil,
+           !scrubberIsDriving,
+           interactiveDismissalPage == nil {
             pagingScrollView.contentOffset = CGPoint(x: CGFloat(selectedIndex) * stride, y: 0)
         }
         let deviceBottomInset = max(window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom, 12)
@@ -936,6 +1039,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             height: 20
         )
         isLayingOut = false
+        updatePagingParallax()
         startEntranceIfPossible()
     }
 
@@ -958,13 +1062,17 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         self.sourceFrame = sourceFrame
         self.chromeVisible = chromeVisible
         self.reduceMotion = reduceMotion
+        updatePagingParallax()
         self.chromeBridge = chromeBridge
 
         if self.images != images {
             rebuildPages(images: images, selection: selection)
-        } else if images.indices.contains(selection), selection != selectedIndex, !pagingScrollView.isDragging {
-            setSelectedIndex(selection, animated: entranceCompleted, notify: false)
         }
+        // UIKit remains the sole selection and motion owner while presented.
+        // Its settled page is published to SwiftUI, but reflecting a stale
+        // binding back during deceleration can replay the previous index and
+        // reverse a short swipe. A changed image collection rebuilds from the
+        // current binding above, which is the only external reset needed.
 
         scrubber.setChromeVisible(
             entranceCompleted && chromeVisible && !currentPageIsZoomed && !isDismissing,
@@ -979,11 +1087,25 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     func prepareForRemoval() {
+        dismissalTransition?.stop()
+        dismissalTransition = nil
         currentAnimator?.stopAnimation(true)
         currentAnimator = nil
         loadTasks.values.forEach { $0.cancel() }
         loadTasks.removeAll()
         scrubber.prepareForRemoval()
+    }
+
+    private func updatePagingParallax() {
+        let enabled = entranceCompleted && !reduceMotion && !isDismissing
+            && interactiveDismissalPage == nil && !scrubberIsDriving
+        for page in pages.values {
+            let viewport = CGRect(
+                x: pagingScrollView.contentOffset.x - page.frame.minX,
+                y: 0, width: bounds.width, height: bounds.height
+            )
+            page.setPagingParallax(viewport: viewport, enabled: enabled)
+        }
     }
 
     private var pageStride: CGFloat { bounds.width + interpageSpacing }
@@ -993,7 +1115,21 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     private var currentPageIsZoomed: Bool {
-        (currentPage?.zoomView.zoomScale ?? 1) > 1.01
+        currentPage?.zoomView.isUserZoomedIn ?? false
+    }
+
+    private var dismissalFocusIndex: Int? {
+        guard !images.isEmpty, pageStride > 0 else { return nil }
+        let pagePosition = pagingScrollView.contentOffset.x / pageStride
+        let lowerIndex = floor(pagePosition)
+        let pageFraction = pagePosition - lowerIndex
+        let proposedIndex: Int
+        if abs(pageFraction - 0.5) <= 0.0001 {
+            proposedIndex = selectedIndex
+        } else {
+            proposedIndex = Int(pageFraction > 0.5 ? lowerIndex + 1 : lowerIndex)
+        }
+        return min(max(proposedIndex, 0), images.count - 1)
     }
 
     private func rebuildPages(images: [URL], selection: Int) {
@@ -1003,6 +1139,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         pages.removeAll()
         self.images = images
         selectedIndex = min(max(selection, 0), max(images.count - 1, 0))
+        updatePositionLabelSelection()
         entranceStarted = false
         entranceCompleted = false
 
@@ -1011,6 +1148,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             page.zoomView.onZoomChange = { [weak self, weak page] zoomed in
                 guard let self, self.pages[self.selectedIndex] === page else { return }
                 self.pagingScrollView.isScrollEnabled = !zoomed
+                self.updatePagingParallax()
                 self.scrubber.setChromeVisible(self.chromeVisible && !zoomed && !self.isDismissing, animated: true)
                 self.updatePositionLabelAlpha(animated: true)
             }
@@ -1147,56 +1285,44 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         )
     }
 
-    private func setSelectedIndex(_ index: Int, animated: Bool, notify: Bool) {
-        guard images.indices.contains(index) else { return }
-        let previous = selectedIndex
-        selectedIndex = index
-        updatePageAccessibility()
-        pages[previous]?.zoomView.resetZoom(animated: false)
-        pagingScrollView.isScrollEnabled = true
-        loadImages(around: index)
-        let offset = CGPoint(x: CGFloat(index) * pageStride, y: 0)
-        pagingScrollView.setContentOffset(offset, animated: animated)
-        scrubber.setSelectedIndex(index, animated: animated)
-        if notify, previous != index { onSelectionChanged?(index) }
-    }
-
     private func selectFromScrubber(_ index: Int) {
         guard index != selectedIndex else { return }
         scrubberIsDriving = true
         let previous = selectedIndex
         selectedIndex = index
+        updatePositionLabelSelection()
         updatePageAccessibility()
         pages[previous]?.zoomView.resetZoom(animated: false)
         pagingScrollView.isScrollEnabled = true
         loadImages(around: index)
         pagingScrollView.contentOffset = CGPoint(x: CGFloat(index) * pageStride, y: 0)
         scrubberIsDriving = false
+        updatePagingParallax()
         onSelectionChanged?(index)
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === pagingScrollView else { return }
+        let progress = max(
+            0,
+            min(CGFloat(max(images.count - 1, 0)), scrollView.contentOffset.x / pageStride)
+        )
         pendingPageIndex = nil
-        pagerDragOriginIndex = selectedIndex
-        scrubber.beginPagerMovement(at: CGFloat(selectedIndex))
+        scrubber.beginPagerMovement(at: progress)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard scrollView === pagingScrollView,
-              !isLayingOut,
-              !scrubberIsDriving,
+        guard scrollView === pagingScrollView, !isLayingOut else { return }
+        updatePagingParallax()
+        guard !scrubberIsDriving,
               scrollView.isDragging || pendingPageIndex != nil,
               pageStride > 0
         else { return }
         let progress = max(0, min(CGFloat(max(images.count - 1, 0)), scrollView.contentOffset.x / pageStride))
         scrubber.updatePagerProgress(progress)
-        let focusedIndex = Int(progress.rounded())
-        loadImages(around: focusedIndex)
-        commitVisiblePage(focusedIndex)
         if !scrollView.isDragging,
            let pendingPageIndex,
-           abs(scrollView.contentOffset.x - CGFloat(pendingPageIndex) * pageStride) < 12 {
+           abs(scrollView.contentOffset.x - CGFloat(pendingPageIndex) * pageStride) <= 0.5 {
             finishPagerMovement(at: pendingPageIndex)
         }
     }
@@ -1207,15 +1333,16 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
         guard scrollView === pagingScrollView, pageStride > 0 else { return }
-        let origin = pagerDragOriginIndex ?? selectedIndex
-        var target = Int((targetContentOffset.pointee.x / pageStride).rounded())
-        if abs(velocity.x) > 0.35 {
-            target = velocity.x > 0 ? origin + 1 : origin - 1
-        }
-        target = min(max(target, origin - 1), origin + 1)
-        target = min(max(target, 0), max(images.count - 1, 0))
+        // Preserve UIKit's velocity-sensitive paging target, including short
+        // flicks that would not cross half a page under ordinary deceleration.
+        let target = min(
+            max(Int((targetContentOffset.pointee.x / pageStride).rounded()), 0),
+            max(images.count - 1, 0)
+        )
         pendingPageIndex = target
         targetContentOffset.pointee.x = CGFloat(target) * pageStride
+        let direction = velocity.x == 0 ? 0 : (velocity.x > 0 ? 1 : -1)
+        loadImage(at: target + direction)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -1250,12 +1377,11 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             max(targetIndex ?? Int((pagingScrollView.contentOffset.x / pageStride).rounded()), 0),
             max(images.count - 1, 0)
         )
-        let hadPendingTarget = pendingPageIndex != nil
         pendingPageIndex = nil
-        pagerDragOriginIndex = nil
         commitVisiblePage(index)
         scrubber.endPagerMovement(selectedIndex: index)
-        if !hadPendingTarget { pagingScrollView.contentOffset.x = CGFloat(index) * pageStride }
+        pagingScrollView.contentOffset.x = CGFloat(index) * pageStride
+        updatePagingParallax()
     }
 
     private func commitVisiblePage(_ index: Int) {
@@ -1263,10 +1389,21 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         guard index != selectedIndex else { return }
         let previous = selectedIndex
         selectedIndex = index
+        updatePositionLabelSelection()
         updatePageAccessibility()
         pages[previous]?.zoomView.resetZoom(animated: false)
         loadImages(around: index)
         onSelectionChanged?(index)
+    }
+
+    private func updatePositionLabelSelection() {
+        guard !images.isEmpty else { return }
+        let position = "Photo \(selectedIndex + 1) of \(images.count)"
+        setPositionLabel(
+            text: "\(selectedIndex + 1) of \(images.count)",
+            accessibilityLabel: position,
+            visible: positionLabelEnabled
+        )
     }
 
     private func updatePageAccessibility() {
@@ -1275,70 +1412,284 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         }
     }
 
+    private func isolateDismissalPage(_ focusedPage: PhotoViewerPageView?) {
+        for page in pages.values {
+            page.isHidden = focusedPage != nil && page !== focusedPage
+        }
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === dismissalPan,
-              entranceCompleted,
+        guard entranceCompleted,
               !isDismissing,
-              !currentPageIsZoomed,
-              let pan = gestureRecognizer as? UIPanGestureRecognizer
+              let candidateIndex = dismissalFocusIndex,
+              let candidatePage = pages[candidateIndex],
+              candidatePage.image != nil
         else { return false }
-        let velocity = pan.velocity(in: self)
-        return abs(velocity.y) > 10 && abs(velocity.y) > abs(velocity.x) * 1.12
+
+        if gestureRecognizer === dismissalPan {
+            let velocity = dismissalPan.velocity(in: self)
+            let translation = dismissalPan.translation(in: self)
+            let intent = hypot(velocity.x, velocity.y) > 1 ? velocity : translation
+            return abs(intent.y) > abs(intent.x) * verticalSwipeBias
+                && candidatePage.zoomView.canYieldVerticalPanToDismissal(fingerTranslationY: intent.y)
+        }
+
+        if gestureRecognizer === dismissalPinch {
+            guard dismissalPinch.velocity < 0,
+                  !candidatePage.zoomView.isUserZoomedIn
+            else { return false }
+            let touchCenter = dismissalPinch.location(in: self)
+            return candidatePage.zoomView.displayedImageFrame(in: self).contains(touchCenter)
+        }
+
+        return false
     }
 
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        gestureRecognizer === dismissalPan
+        if gestureRecognizer === dismissalPan {
+            if otherGestureRecognizer === pagingScrollView.panGestureRecognizer {
+                return true
+            }
+            return pages.values.contains {
+                otherGestureRecognizer === $0.zoomView.panGestureRecognizer
+            }
+        }
+        if gestureRecognizer === dismissalPinch {
+            return pages.values.contains {
+                otherGestureRecognizer === $0.zoomView.pinchGestureRecognizer
+            }
+        }
+        return false
     }
 
     @objc private func handleDismissalPan(_ recognizer: UIPanGestureRecognizer) {
-        guard let page = currentPage else { return }
         let translation = recognizer.translation(in: self)
-        let velocity = recognizer.velocity(in: self)
 
         switch recognizer.state {
         case .began:
+            guard let page = preparePageForInteractiveDismissal() else { return }
             currentAnimator?.stopAnimation(true)
             currentAnimator = nil
-            initialDismissCenter = page.center
-            initialDismissTouch = recognizer.location(in: page)
-            dismissalTranslation = .zero
+            guard beginPersistentDismissalTransition(
+                from: page,
+                touchLocation: recognizer.location(in: self)
+            ) else {
+                restorePagingAfterDismissal(settlingIndex: interactiveDismissalSettlingIndex)
+                return
+            }
             onDismissalInteractionChanged?(true)
             chromeBridge?.setDismissal(active: true, progress: 0)
             scrubber.setDismissalProgress(0)
             positionLabelDismissalProgress = 0
             updatePositionLabelAlpha(animated: false)
+            beginDismissalDirectionTracking(at: translation.y)
+            applyDismissalTransform(translation: translation)
         case .changed:
-            dismissalTranslation = translation
-            applyDismissalTransform(to: page, translation: translation)
+            guard interactiveDismissalPage != nil else { return }
+            updateDismissalDirectionTracking(at: translation.y)
+            applyDismissalTransform(translation: translation)
         case .ended:
-            finishInteractiveDismissal(page: page, translation: translation, velocity: velocity, cancelled: false)
+            guard let page = interactiveDismissalPage else { return }
+            updateDismissalDirectionTracking(at: translation.y)
+            finishInteractiveDismissal(
+                page: page,
+                cancelled: false,
+                translation: translation,
+                velocity: recognizer.velocity(in: self)
+            )
         case .cancelled, .failed:
-            finishInteractiveDismissal(page: page, translation: translation, velocity: velocity, cancelled: true)
+            guard let page = interactiveDismissalPage else { return }
+            finishInteractiveDismissal(
+                page: page,
+                cancelled: true,
+                translation: translation,
+                velocity: recognizer.velocity(in: self)
+            )
         default:
             break
         }
     }
 
-    private func applyDismissalTransform(to page: UIView, translation: CGPoint) {
+    @objc private func handleDismissalPinch(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            guard let page = preparePageForInteractiveDismissal() else { return }
+            currentAnimator?.stopAnimation(true)
+            currentAnimator = nil
+            let touchCenter = recognizer.location(in: self)
+            guard beginPersistentDismissalTransition(
+                from: page,
+                touchLocation: touchCenter
+            ) else {
+                restorePagingAfterDismissal(settlingIndex: interactiveDismissalSettlingIndex)
+                return
+            }
+            initialPinchCentroid = touchCenter
+            beginPinchDirectionTracking(scale: recognizer.scale, velocity: recognizer.velocity)
+            onDismissalInteractionChanged?(true)
+            chromeBridge?.setDismissal(active: true, progress: 0)
+            scrubber.setDismissalProgress(0)
+            positionLabelDismissalProgress = 0
+            updatePositionLabelAlpha(animated: false)
+            applyPinchDismissalTransform(recognizer)
+        case .changed:
+            guard interactiveDismissalPage != nil else { return }
+            updatePinchDirectionTracking(scale: recognizer.scale)
+            applyPinchDismissalTransform(recognizer)
+        case .ended:
+            guard let page = interactiveDismissalPage else { return }
+            updatePinchDirectionTracking(scale: recognizer.scale)
+            finishPinchDismissal(page: page, cancelled: false)
+        case .cancelled, .failed:
+            guard let page = interactiveDismissalPage else { return }
+            finishPinchDismissal(page: page, cancelled: true)
+        default:
+            break
+        }
+    }
+
+    private func applyPinchDismissalTransform(_ recognizer: UIPinchGestureRecognizer) {
+        guard let transition = dismissalTransition else { return }
+        let snapshot = transition.snapshot
+        let scale = min(max(recognizer.scale, 0.2), 1.25)
+        let touchCenter = recognizer.location(in: self)
+        let translation = CGPoint(
+            x: touchCenter.x - initialPinchCentroid.x,
+            y: touchCenter.y - initialPinchCentroid.y
+        )
+        let localCenter = CGPoint(
+            x: transition.initialBounds.midX,
+            y: transition.initialBounds.midY
+        )
+        let pivotShift = CGPoint(
+            x: (1 - scale) * (initialDismissTouch.x - localCenter.x),
+            y: (1 - scale) * (initialDismissTouch.y - localCenter.y)
+        )
+        snapshot.transform = CGAffineTransform(scaleX: scale, y: scale)
+        snapshot.center = CGPoint(
+            x: transition.initialCenter.x + translation.x + pivotShift.x,
+            y: transition.initialCenter.y + translation.y + pivotShift.y
+        )
+
+        let progress = min(max((1 - scale) * 1.5, 0), 1)
+        transition.update(interactionProgress: progress)
+        backdropView.alpha = 1 - progress * 0.82
+        chromeBridge?.setDismissal(active: true, progress: progress)
+        scrubber.setDismissalProgress(progress)
+        positionLabelDismissalProgress = progress
+        updatePositionLabelAlpha(animated: false)
+    }
+
+    private func beginPinchDirectionTracking(scale: CGFloat, velocity: CGFloat) {
+        pinchDirectionIsInward = velocity < 0
+        pinchDirectionExtremeScale = scale
+    }
+
+    private func updatePinchDirectionTracking(scale: CGFloat) {
+        let minimumDirectionChange: CGFloat = 0.05
+        if pinchDirectionIsInward {
+            pinchDirectionExtremeScale = min(pinchDirectionExtremeScale, scale)
+            if scale - pinchDirectionExtremeScale > minimumDirectionChange {
+                pinchDirectionIsInward = false
+                pinchDirectionExtremeScale = scale
+            }
+        } else {
+            pinchDirectionExtremeScale = max(pinchDirectionExtremeScale, scale)
+            if pinchDirectionExtremeScale - scale > minimumDirectionChange {
+                pinchDirectionIsInward = true
+                pinchDirectionExtremeScale = scale
+            }
+        }
+    }
+
+    private func finishPinchDismissal(
+        page: PhotoViewerPageView,
+        cancelled: Bool
+    ) {
+        if !cancelled && pinchDirectionIsInward {
+            resumePersistentDismissal(from: page)
+        } else {
+            cancelPersistentDismissal(page: page, initialVelocity: .zero)
+        }
+    }
+
+    private func preparePageForInteractiveDismissal() -> PhotoViewerPageView? {
+        guard let index = dismissalFocusIndex,
+              let page = pages[index]
+        else { return nil }
+
+        // Set this before publishing the selection change below so any layout
+        // pass triggered by SwiftUI cannot recenter the scroll view.
+        interactiveDismissalPage = page
+        isolateDismissalPage(page)
+        // Center the most visible photo before dismissal and hide its neighbors.
+        let focusedOffset = CGPoint(x: CGFloat(index) * pageStride, y: 0)
+        pagingScrollView.setContentOffset(focusedOffset, animated: false)
+        commitVisiblePage(index)
+        scrubber.endPagerMovement(selectedIndex: index)
+        interactiveDismissalSettlingIndex = index
+        interactiveDismissalTargetOffset = focusedOffset
+        pendingPageIndex = nil
+        return page
+    }
+
+    private func beginPersistentDismissalTransition(
+        from page: PhotoViewerPageView,
+        touchLocation: CGPoint
+    ) -> Bool {
+        guard let image = page.image else { return false }
+        page.setPagingParallax(viewport: .zero, enabled: false)
+        let startFrame = page.zoomView.displayedImageFrame(in: self)
+        guard startFrame.width > 0, startFrame.height > 0 else { return false }
+
+        let snapshot = UIImageView(image: image)
+        snapshot.contentMode = .scaleAspectFit
+        snapshot.clipsToBounds = true
+        snapshot.frame = startFrame
+        snapshot.layer.cornerCurve = .continuous
+        insertSubview(snapshot, aboveSubview: pagingScrollView)
+
+        let transition = PhotoViewerDismissalTransition(
+            snapshot: snapshot,
+            reduceMotion: reduceMotion
+        )
+        dismissalTransition = transition
+        transitionImageView = snapshot
+        currentAnimator = nil
+        initialDismissTouch = CGPoint(
+            x: touchLocation.x - startFrame.minX,
+            y: touchLocation.y - startFrame.minY
+        )
+        page.alpha = 0
+        return true
+    }
+
+    private func applyDismissalTransform(translation: CGPoint) {
+        guard let transition = dismissalTransition else { return }
+        let snapshot = transition.snapshot
         let horizontal = resisted(translation.x, distance: 100)
         let vertical = translation.y >= 0 ? translation.y : resisted(translation.y, distance: 100)
         let downwardDistance = max(vertical, 0)
         let cosineScale = cos(atan(downwardDistance / 200))
         let scale = 1 + (cosineScale - 1) * 0.5
-        let center = CGPoint(x: page.bounds.midX, y: page.bounds.midY)
+        let center = CGPoint(
+            x: transition.initialBounds.midX,
+            y: transition.initialBounds.midY
+        )
         let pivotShift = CGPoint(
             x: (1 - scale) * (initialDismissTouch.x - center.x),
             y: (1 - scale) * (initialDismissTouch.y - center.y)
         )
-        page.transform = CGAffineTransform(scaleX: scale, y: scale)
-        page.center = CGPoint(
-            x: initialDismissCenter.x + horizontal + pivotShift.x,
-            y: initialDismissCenter.y + vertical + pivotShift.y
+        snapshot.transform = CGAffineTransform(scaleX: scale, y: scale)
+        snapshot.center = CGPoint(
+            x: transition.initialCenter.x + horizontal + pivotShift.x,
+            y: transition.initialCenter.y + vertical + pivotShift.y
         )
         let progress = downwardDistance / 400
+        transition.update(interactionProgress: progress)
         backdropView.alpha = 1 - min(progress, 1) * 0.82
         chromeBridge?.setDismissal(active: true, progress: progress)
         scrubber.setDismissalProgress(progress)
@@ -1353,107 +1704,220 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             : distance * log(1 + abs(value) / distance)
     }
 
+    private func beginDismissalDirectionTracking(at translationY: CGFloat) {
+        dismissalDirectionIsDown = translationY > 0
+        dismissalDirectionExtremeY = translationY
+    }
+
+    private func updateDismissalDirectionTracking(at translationY: CGFloat) {
+        let minimumDirectionChange: CGFloat = 5
+        if dismissalDirectionIsDown {
+            dismissalDirectionExtremeY = max(dismissalDirectionExtremeY, translationY)
+            if dismissalDirectionExtremeY - translationY > minimumDirectionChange {
+                dismissalDirectionIsDown = false
+                dismissalDirectionExtremeY = translationY
+            }
+        } else {
+            dismissalDirectionExtremeY = min(dismissalDirectionExtremeY, translationY)
+            if translationY - dismissalDirectionExtremeY > minimumDirectionChange {
+                dismissalDirectionIsDown = true
+                dismissalDirectionExtremeY = translationY
+            }
+        }
+    }
+
     private func finishInteractiveDismissal(
         page: PhotoViewerPageView,
+        cancelled: Bool,
         translation: CGPoint,
-        velocity: CGPoint,
-        cancelled: Bool
+        velocity: CGPoint
     ) {
-        let sameDirection = translation.y == 0 || velocity.y == 0 || translation.y.sign == velocity.y.sign
-        let shouldFinish = !cancelled && sameDirection && (
-            abs(translation.y) > 72 || abs(velocity.y) > 520
-        )
+        // Upward movement rubber-bands back. A downward release can dismiss.
+        let shouldFinish = !cancelled && dismissalDirectionIsDown
         if shouldFinish {
-            completeDismissal(from: page)
+            resumePersistentDismissal(from: page)
         } else {
-            let animator = UIViewPropertyAnimator(duration: reduceMotion ? 0.01 : 0.30, dampingRatio: 1) {
-                page.transform = .identity
-                page.center = self.initialDismissCenter
+            let initialVelocity = dismissalTransition.map {
+                cancellationSpringVelocity(
+                    translation: translation,
+                    velocity: velocity,
+                    transition: $0
+                )
+            } ?? .zero
+            cancelPersistentDismissal(page: page, initialVelocity: initialVelocity)
+        }
+    }
+
+    private func cancelPersistentDismissal(
+        page: PhotoViewerPageView,
+        initialVelocity: CGVector
+    ) {
+        let targetOffset = interactiveDismissalTargetOffset
+        let settlingIndex = interactiveDismissalSettlingIndex
+        guard let transition = dismissalTransition else {
+            page.alpha = 1
+            restorePagingAfterDismissal(settlingIndex: settlingIndex)
+            return
+        }
+        currentAnimator = transition.resume(
+            bounds: transition.initialBounds,
+            center: transition.initialCenter,
+            cornerRadius: 0,
+            alpha: 1,
+            initialVelocity: initialVelocity,
+            alongside: {
+                if let targetOffset {
+                    self.pagingScrollView.contentOffset = targetOffset
+                }
                 self.backdropView.alpha = 1
                 self.chromeBridge?.setDismissal(active: true, progress: 0)
                 self.scrubber.setDismissalProgress(0)
                 self.positionLabelDismissalProgress = 0
                 self.updatePositionLabelAlpha(animated: false)
-            }
-            currentAnimator = animator
-            animator.addCompletion { [weak self] _ in
-                guard let self else { return }
-                self.currentAnimator = nil
-                self.dismissalTranslation = .zero
-                self.scrubber.setChromeVisible(self.chromeVisible && !self.currentPageIsZoomed, animated: true)
-                self.chromeBridge?.setDismissal(active: false, progress: 0)
-                self.onDismissalInteractionChanged?(false)
-            }
-            animator.startAnimation()
+            }, completion: { [weak self, weak page] in
+            guard let self else { return }
+            page?.alpha = 1
+            transition.snapshot.removeFromSuperview()
+            self.dismissalTransition = nil
+            self.transitionImageView = nil
+            self.currentAnimator = nil
+            self.restorePagingAfterDismissal(settlingIndex: settlingIndex)
+            self.scrubber.setChromeVisible(self.chromeVisible && !self.currentPageIsZoomed, animated: true)
+            self.chromeBridge?.setDismissal(active: false, progress: 0)
+            self.onDismissalInteractionChanged?(false)
+        })
+    }
+
+    private func cancellationSpringVelocity(
+        translation: CGPoint,
+        velocity: CGPoint,
+        transition: PhotoViewerDismissalTransition
+    ) -> CGVector {
+        // Apply the resistance derivative to the release velocity so the
+        // return spring starts at the image's current on-screen velocity.
+        let horizontalDerivative = 1 / (1 + abs(translation.x) / 100)
+        let verticalDerivative = translation.y >= 0
+            ? 1
+            : 1 / (1 + abs(translation.y) / 100)
+        let trackedVelocity = CGPoint(
+            x: velocity.x * horizontalDerivative,
+            y: velocity.y * verticalDerivative
+        )
+        return CGVector(
+            dx: normalizedSpringVelocity(
+                trackedVelocity.x,
+                remainingDistance: transition.initialCenter.x - transition.snapshot.center.x
+            ),
+            dy: normalizedSpringVelocity(
+                trackedVelocity.y,
+                remainingDistance: transition.initialCenter.y - transition.snapshot.center.y
+            )
+        )
+    }
+
+    private func normalizedSpringVelocity(
+        _ velocity: CGFloat,
+        remainingDistance: CGFloat
+    ) -> CGFloat {
+        guard abs(remainingDistance) > 0.5 else { return 0 }
+        return velocity / remainingDistance
+    }
+
+    private func restorePagingAfterDismissal(settlingIndex: Int?) {
+        interactiveDismissalPage = nil
+        interactiveDismissalTargetOffset = nil
+        interactiveDismissalSettlingIndex = nil
+        dismissalDirectionIsDown = false
+        dismissalDirectionExtremeY = 0
+        initialPinchCentroid = .zero
+        pinchDirectionIsInward = false
+        pinchDirectionExtremeScale = 1
+        isolateDismissalPage(nil)
+        pagingScrollView.panGestureRecognizer.isEnabled = true
+        if let settlingIndex {
+            finishPagerMovement(at: settlingIndex)
         }
     }
 
     private func beginProgrammaticDismissal() {
         guard entranceCompleted, !isDismissing, let page = currentPage else { return }
+        isolateDismissalPage(page)
+        interactiveDismissalPage = page
+        interactiveDismissalSettlingIndex = selectedIndex
+        guard beginPersistentDismissalTransition(
+            from: page,
+            touchLocation: CGPoint(x: bounds.midX, y: bounds.midY)
+        ) else {
+            onDismissed?()
+            return
+        }
         onDismissalInteractionChanged?(true)
         chromeBridge?.setDismissal(active: true, progress: 0)
         scrubber.setDismissalProgress(0)
         positionLabelDismissalProgress = 0
         updatePositionLabelAlpha(animated: false)
-        completeDismissal(from: page)
+        resumePersistentDismissal(from: page)
     }
 
-    private func completeDismissal(from page: PhotoViewerPageView) {
-        guard !isDismissing, let image = page.image else {
+    private func resumePersistentDismissal(from page: PhotoViewerPageView) {
+        guard !isDismissing, let transition = dismissalTransition else {
+            pagingScrollView.panGestureRecognizer.isEnabled = true
             onDismissed?()
             return
         }
+        interactiveDismissalPage = nil
+        interactiveDismissalTargetOffset = nil
+        interactiveDismissalSettlingIndex = nil
         isDismissing = true
-        let startFrame = page.zoomView.displayedImageFrame(in: self)
-        let targetFrame = convertedSourceFrame() ?? startFrame.offsetBy(dx: 0, dy: bounds.height * 0.25)
-        let snapshot = UIImageView(image: image)
-        snapshot.contentMode = .scaleAspectFit
-        snapshot.clipsToBounds = true
-        snapshot.frame = startFrame
-        snapshot.layer.cornerCurve = .continuous
-        insertSubview(snapshot, aboveSubview: pagingScrollView)
-        transitionImageView = snapshot
-        page.alpha = 0
-
-        let duration: TimeInterval
-        if reduceMotion {
-            duration = 0.01
-        } else {
-            let velocityFactor = min(abs(dismissalTranslation.y) / 1_000, 1)
-            duration = 0.30 - 0.08 * velocityFactor
-        }
-        let animator = UIViewPropertyAnimator(duration: duration, dampingRatio: 1) {
-            snapshot.frame = targetFrame
-            snapshot.layer.cornerRadius = self.sourceFrame == nil ? 0 : 8
-            snapshot.alpha = 0
-            self.backdropView.alpha = 0
-            self.chromeBridge?.setDismissal(active: true, progress: 1)
-            self.scrubber.setDismissalProgress(1)
-            self.positionLabelDismissalProgress = 1
-            self.updatePositionLabelAlpha(animated: false)
-        }
-        currentAnimator = animator
-        animator.addCompletion { [weak self] _ in
+        let initialFrame = CGRect(
+            x: transition.initialCenter.x - transition.initialBounds.width / 2,
+            y: transition.initialCenter.y - transition.initialBounds.height / 2,
+            width: transition.initialBounds.width,
+            height: transition.initialBounds.height
+        )
+        let targetFrame = convertedSourceFrame()
+            ?? initialFrame.offsetBy(dx: 0, dy: bounds.height * 0.25)
+        currentAnimator = transition.resume(
+            bounds: CGRect(origin: .zero, size: targetFrame.size),
+            center: CGPoint(x: targetFrame.midX, y: targetFrame.midY),
+            cornerRadius: sourceFrame == nil ? 0 : 8,
+            alpha: 0,
+            alongside: {
+                self.backdropView.alpha = 0
+                self.chromeBridge?.setDismissal(active: true, progress: 1)
+                self.scrubber.setDismissalProgress(1)
+                self.positionLabelDismissalProgress = 1
+                self.updatePositionLabelAlpha(animated: false)
+            }, completion: { [weak self] in
             guard let self else { return }
+            transition.snapshot.removeFromSuperview()
+            self.dismissalTransition = nil
+            self.transitionImageView = nil
             self.currentAnimator = nil
+            self.isDismissing = false
+            self.pagingScrollView.panGestureRecognizer.isEnabled = true
             self.onDismissed?()
-        }
-        animator.startAnimation()
+        })
     }
 }
 
 @MainActor
 private final class PhotoViewerPageView: UIView {
     let zoomView = PhotoZoomScrollView()
+    private let parallaxClipView = UIView()
+    private let parallaxContentView = UIView()
+    private var pagingViewport = CGRect.zero
+    private var pagingParallaxEnabled = false
     private let spinner = UIActivityIndicatorView(style: .medium)
     private(set) var image: UIImage?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        zoomView.frame = bounds
-        zoomView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        addSubview(zoomView)
+        parallaxClipView.clipsToBounds = true
+        addSubview(parallaxClipView)
+        parallaxClipView.addSubview(parallaxContentView)
+        parallaxContentView.addSubview(zoomView)
         spinner.color = .white
         spinner.startAnimating()
         addSubview(spinner)
@@ -1463,12 +1927,49 @@ private final class PhotoViewerPageView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layoutPhotoContent()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    func setPagingParallax(viewport: CGRect, enabled: Bool) {
+        pagingViewport = viewport
+        pagingParallaxEnabled = enabled
+        layoutPhotoContent()
+    }
+
+    private func layoutPhotoContent() {
+        var clipRect = bounds
+        var offset: CGFloat = 0
+        if pagingParallaxEnabled, !zoomView.isUserZoomedIn,
+           let image, image.size.width > 0, image.size.height > 0 {
+            let scale = min(bounds.width / image.size.width, bounds.height / image.size.height)
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let imageFrame = CGRect(
+                x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                width: size.width, height: size.height
+            )
+            offset = PhotoPagingParallax.offset(
+                for: imageFrame, in: pagingViewport,
+                displayScale: window?.screen.scale ?? traitCollection.displayScale
+            )
+            if offset != 0 { clipRect = imageFrame }
+        }
+        // Keep the clipping window fixed while the full-size zoom canvas moves
+        // inside it. At rest, during zoom, or with Reduce Motion, use the full
+        // canvas so neither gestures nor the source-image handoff are cropped.
+        parallaxClipView.frame = clipRect
+        parallaxContentView.bounds = CGRect(origin: .zero, size: bounds.size)
+        parallaxContentView.center = CGPoint(
+            x: bounds.midX - clipRect.minX + offset,
+            y: bounds.midY - clipRect.minY
+        )
+        zoomView.frame = parallaxContentView.bounds
     }
 
     func setImage(_ image: UIImage) {
         self.image = image
         zoomView.setImage(image)
+        layoutPhotoContent()
         spinner.stopAnimating()
         spinner.removeFromSuperview()
     }
@@ -1580,9 +2081,7 @@ private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
     }
 
     private var dismissalAlpha: CGFloat {
-        // Photos routes its masked library scrubber through a separate element-
-        // visibility modifier instead of sharing the general chrome opacity.
-        // It is effectively gone early in an interactive dismissal.
+        // Fade the filmstrip out early, independently of the navigation controls.
         1 - min(max(dismissalProgress / 0.35, 0), 1)
     }
 
@@ -2012,12 +2511,14 @@ private struct ZoomablePhoto: UIViewRepresentable {
 }
 
 private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
+    private static let fullyZoomedOutTolerance: CGFloat = 0.00001
     let imageView = UIImageView()
     var onZoomChange: ((Bool) -> Void)?
     var onSingleTap: (() -> Void)?
     private var viewport = CGSize.zero
     private var reportedZoomed = false
     private var interactionEnabled = true
+    private let verticalSwipeBias: CGFloat = 1 / tan(.pi / 6)
 
     init() {
         super.init(frame: .zero)
@@ -2041,7 +2542,7 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
         addGestureRecognizer(singleTap)
         isAccessibilityElement = true
         accessibilityLabel = "Photo"
-        accessibilityHint = "Pinch or double-tap to zoom. When zoomed in, drag beyond the image edges. Swipe to change photos when zoomed out."
+        accessibilityHint = "Pinch outward or double-tap to zoom. Pinch inward to close when zoomed out. When zoomed in, drag beyond the image edges. Swipe to change photos when zoomed out."
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Zoom in", target: self, selector: #selector(zoomIn)),
             UIAccessibilityCustomAction(name: "Reset zoom", target: self, selector: #selector(resetZoomAccessibility))
@@ -2049,6 +2550,46 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    var isUserZoomedIn: Bool {
+        zoomScale > minimumZoomScale + Self.fullyZoomedOutTolerance
+    }
+
+    func canYieldVerticalPanToDismissal(fingerTranslationY: CGFloat) -> Bool {
+        guard isUserZoomedIn else { return true }
+        let edgeTolerance: CGFloat = 1
+        let minimumY = -adjustedContentInset.top
+        let maximumY = max(
+            minimumY,
+            contentSize.height - bounds.height + adjustedContentInset.bottom
+        )
+        if fingerTranslationY > 0 {
+            return contentOffset.y <= minimumY + edgeTolerance
+        }
+        if fingerTranslationY < 0 {
+            return contentOffset.y >= maximumY - edgeTolerance
+        }
+        return false
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === pinchGestureRecognizer,
+           !isUserZoomedIn,
+           (pinchGestureRecognizer?.velocity ?? 0) < 0 {
+            return false
+        }
+
+        if gestureRecognizer === panGestureRecognizer, isUserZoomedIn {
+            let velocity = panGestureRecognizer.velocity(in: self)
+            let translation = panGestureRecognizer.translation(in: self)
+            let intent = hypot(velocity.x, velocity.y) > 1 ? velocity : translation
+            if abs(intent.y) > abs(intent.x) * verticalSwipeBias,
+               canYieldVerticalPanToDismissal(fingerTranslationY: intent.y) {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
 
     func setImage(_ image: UIImage) {
         guard imageView.image !== image else { return }
@@ -2082,7 +2623,7 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        let zoomed = zoomScale > 1.01
+        let zoomed = isUserZoomedIn
         panGestureRecognizer.isEnabled = interactionEnabled && zoomed
         updatePanInsets()
         if reportedZoomed != zoomed {
@@ -2104,7 +2645,7 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
         if !enabled && zoomScale != 1 {
             setZoomScale(1, animated: false)
         }
-        panGestureRecognizer.isEnabled = enabled && zoomScale > 1.01
+        panGestureRecognizer.isEnabled = enabled && isUserZoomedIn
     }
 
     private func updatePanInsets() {
@@ -2127,11 +2668,11 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     @objc private func toggleZoom(_ gesture: UITapGestureRecognizer) {
-        if zoomScale > 1.01 {
+        if isUserZoomedIn {
             setZoomScale(1, animated: true)
         } else {
             let point = gesture.location(in: imageView)
-            let size = CGSize(width: bounds.width / 3, height: bounds.height / 3)
+            let size = CGSize(width: bounds.width / 2.5, height: bounds.height / 2.5)
             zoom(
                 to: CGRect(
                     x: point.x - size.width / 2,
@@ -2149,7 +2690,7 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
     }
 
     @objc private func zoomIn() -> Bool {
-        setZoomScale(3, animated: true)
+        setZoomScale(2.5, animated: true)
         return true
     }
 
