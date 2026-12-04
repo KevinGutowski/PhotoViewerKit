@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix a SwiftUI full-screen cover freeze caused by repeatedly replacing unchanged header and toolbar configuration.
+
 - Add editable Photos, navigation-bar, and minimal layout presets.
 - Allow built-in and custom actions in either navigation group or any bottom-toolbar position, without automatic Share insertion in explicit layouts.
 - Add title/subtitle font and color controls, with Dynamic Type scaling.

@@ -678,6 +678,15 @@ final class PhotoViewerGalleryController: UIViewController {
     private var configuredLayout: PhotoViewerLayout?
     private var layoutProvider: PhotoViewerLayoutProvider?
     private var headerAppearance = PhotoViewerHeaderAppearance()
+    private struct HeaderState: Equatable {
+        var title: String
+        var subtitle: String
+        var style: PhotoViewerHeaderStyle
+        var appearance: PhotoViewerHeaderAppearance
+        var traits: UITraitCollection
+    }
+    private var appliedHeaderState: HeaderState?
+    private var nativeBarItems: [String: (kind: String, item: UIBarButtonItem)] = [:]
     private var selectedItem: PhotoViewerItem?
     private var selection = 0
     private var imageCount = 0
@@ -779,15 +788,18 @@ final class PhotoViewerGalleryController: UIViewController {
                     + [.flexibleSpace] + custom.trailingItems.map { .custom($0) } + [.openOriginal])
         } else { layout = .photos }
         let menu = menuProvider?()
-        navigationItem.leftBarButtonItems = resolve(layout.leadingNavigationItems, menu: menu)
-        navigationItem.rightBarButtonItems = resolve(layout.trailingNavigationItems, menu: menu)
-        let bottom = resolve(layout.toolbarItems, menu: menu)
-        setToolbarItems(bottom, animated: false)
+        let leading = resolve(layout.leadingNavigationItems, menu: menu, placement: "leading")
+        let trailing = resolve(layout.trailingNavigationItems, menu: menu, placement: "trailing")
+        let bottom = resolve(layout.toolbarItems, menu: menu, placement: "bottom")
+        if !sameItems(navigationItem.leftBarButtonItems, leading) { navigationItem.leftBarButtonItems = leading }
+        if !sameItems(navigationItem.rightBarButtonItems, trailing) { navigationItem.rightBarButtonItems = trailing }
+        if !sameItems(toolbarItems, bottom) { setToolbarItems(bottom, animated: false) }
         if layout.showsHeader && activeControls.showsHeader {
             if let titleView = layout.titleView {
-                navigationItem.title = nil
-                if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
-                navigationItem.titleView = titleView
+                appliedHeaderState = nil
+                if navigationItem.title != nil { navigationItem.title = nil }
+                if #available(iOS 26.0, *), navigationItem.subtitle != nil { navigationItem.subtitle = nil }
+                if navigationItem.titleView !== titleView { navigationItem.titleView = titleView }
             } else if !activeTitle.isEmpty || !activeSubtitle.isEmpty {
                 updateHeader(title: activeTitle, subtitle: activeSubtitle, style: activeHeaderStyle)
             } else { clearHeader() }
@@ -802,45 +814,64 @@ final class PhotoViewerGalleryController: UIViewController {
     }
 
     private func clearHeader() {
-        navigationItem.titleView = nil
-        navigationItem.title = nil
-        if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
+        appliedHeaderState = nil
+        if navigationItem.titleView != nil { navigationItem.titleView = nil }
+        if navigationItem.title != nil { navigationItem.title = nil }
+        if #available(iOS 26.0, *), navigationItem.subtitle != nil { navigationItem.subtitle = nil }
     }
 
-    private func resolve(_ descriptors: [PhotoViewerBarItem], menu: UIMenu?) -> [UIBarButtonItem] {
+    private func sameItems(_ current: [UIBarButtonItem]?, _ next: [UIBarButtonItem]) -> Bool {
+        let current = current ?? []
+        return current.count == next.count && zip(current, next).allSatisfy { $0 === $1 }
+    }
+
+    private func nativeItem(at slot: String, kind: String, make: () -> UIBarButtonItem) -> UIBarButtonItem {
+        if let cached = nativeBarItems[slot], cached.kind == kind { return cached.item }
+        let item = make()
+        nativeBarItems[slot] = (kind, item)
+        return item
+    }
+
+    private func resolve(_ descriptors: [PhotoViewerBarItem], menu: UIMenu?, placement: String) -> [UIBarButtonItem] {
         var hasAction = false
-        let result = descriptors.compactMap { descriptor -> UIBarButtonItem? in
+        let result = descriptors.enumerated().compactMap { index, descriptor -> UIBarButtonItem? in
+            let slot = "\(placement)-\(index)"
             let item: UIBarButtonItem
             switch descriptor {
-            case .flexibleSpace: return UIBarButtonItem(systemItem: .flexibleSpace)
+            case .flexibleSpace: return nativeItem(at: slot, kind: "flexible") { UIBarButtonItem(systemItem: .flexibleSpace) }
             case .fixedSpace(let width):
-                let space = UIBarButtonItem(systemItem: .fixedSpace)
-                space.width = max(0, width)
+                let space = nativeItem(at: slot, kind: "fixed") { UIBarButtonItem(systemItem: .fixedSpace) }
+                if space.width != max(0, width) { space.width = max(0, width) }
                 return space
             case .custom(let custom): hasAction = true; return custom
             case .close:
                 guard let symbol = activeControls.closeSystemImage else { return nil }
-                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
-                                       target: self, action: #selector(closeViewer))
-                item.accessibilityLabel = "Close photos"
+                item = nativeItem(at: slot, kind: "close-\(symbol)") {
+                    UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: self, action: #selector(closeViewer))
+                }
+                if item.accessibilityLabel != "Close photos" { item.accessibilityLabel = "Close photos" }
             case .share:
                 guard sharingConfigured, let symbol = activeControls.shareSystemImage else { return nil }
-                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
-                                       target: self, action: #selector(sharePhoto(_:)))
-                item.accessibilityLabel = "Share photo"
-                item.isEnabled = sharingEnabled
+                item = nativeItem(at: slot, kind: "share-\(symbol)") {
+                    UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: self, action: #selector(sharePhoto(_:)))
+                }
+                if item.accessibilityLabel != "Share photo" { item.accessibilityLabel = "Share photo" }
+                if item.isEnabled != sharingEnabled { item.isEnabled = sharingEnabled }
             case .more:
                 guard let menu, !menu.children.isEmpty, let symbol = activeControls.moreSystemImage else { return nil }
-                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: nil, action: nil)
-                item.menu = menu
-                item.accessibilityLabel = "More photo actions"
+                item = nativeItem(at: slot, kind: "more-\(symbol)") {
+                    UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: nil, action: nil)
+                }
+                if item.menu !== menu { item.menu = menu }
+                if item.accessibilityLabel != "More photo actions" { item.accessibilityLabel = "More photo actions" }
             case .openOriginal:
                 guard externalURL != nil, let symbol = activeControls.externalSystemImage else { return nil }
-                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
-                                       target: self, action: #selector(openExternalURL))
-                item.accessibilityLabel = externalActionTitle
+                item = nativeItem(at: slot, kind: "original-\(symbol)") {
+                    UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: self, action: #selector(openExternalURL))
+                }
+                if item.accessibilityLabel != externalActionTitle { item.accessibilityLabel = externalActionTitle }
             }
-            item.tintColor = .white
+            if item.tintColor != .white { item.tintColor = .white }
             hasAction = true
             return item
         }
@@ -871,6 +902,12 @@ final class PhotoViewerGalleryController: UIViewController {
         subtitle: String,
         style: PhotoViewerHeaderStyle
     ) {
+        let state = HeaderState(title: title, subtitle: subtitle, style: style,
+                                appearance: headerAppearance, traits: traitCollection)
+        guard state != appliedHeaderState else { return }
+        appliedHeaderState = state
+        // New text transformers invalidate the glass button even when its text
+        // is unchanged. Avoid feeding that layout invalidation back into SwiftUI.
         if #available(iOS 26.0, *) {
             switch style {
             case .photos:
@@ -1331,14 +1368,15 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
     }
 
     func setPositionLabel(text: String, accessibilityLabel: String, visible: Bool) {
-        positionLabel.text = text
-        positionLabel.accessibilityLabel = accessibilityLabel
+        if positionLabel.text != text { positionLabel.text = text }
+        if positionLabel.accessibilityLabel != accessibilityLabel { positionLabel.accessibilityLabel = accessibilityLabel }
         if positionLabelEnabled != visible { setNeedsLayout() }
         positionLabelEnabled = visible
         updatePositionLabelAlpha(animated: false)
     }
 
     func setMetadata(_ items: [PhotoViewerItem]) {
+        guard self.items != items else { return }
         self.items = items
         updateMetadata()
     }
