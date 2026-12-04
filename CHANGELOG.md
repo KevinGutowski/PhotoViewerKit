@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix photo cropping when a paging swipe changes direction downward while fully zoomed out.
+
 ## 0.1.3 — 2026-12-04
 
 - Fix a SwiftUI full-screen cover freeze caused by repeatedly replacing unchanged header and toolbar configuration.
