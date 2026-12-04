@@ -293,6 +293,14 @@
 				<string>NO</string>
 				<key>ONLY_ACTIVE_ARCH</key>
 				<string>YES</string>
+				<key>MARKETING_VERSION</key>
+				<string>0.1.1</string>
+				<key>CURRENT_PROJECT_VERSION</key>
+				<string>2</string>
+				<key>INFOPLIST_KEY_CFBundleShortVersionString</key>
+				<string>$(MARKETING_VERSION)</string>
+				<key>INFOPLIST_KEY_CFBundleVersion</key>
+				<string>$(CURRENT_PROJECT_VERSION)</string>
 			</dict>
 			<key>name</key>
 			<string>Debug</string>
@@ -329,6 +337,14 @@
 				<string>PhotoViewer Demo</string>
 				<key>ALWAYS_SEARCH_USER_PATHS</key>
 				<string>NO</string>
+				<key>MARKETING_VERSION</key>
+				<string>0.1.1</string>
+				<key>CURRENT_PROJECT_VERSION</key>
+				<string>2</string>
+				<key>INFOPLIST_KEY_CFBundleShortVersionString</key>
+				<string>$(MARKETING_VERSION)</string>
+				<key>INFOPLIST_KEY_CFBundleVersion</key>
+				<string>$(CURRENT_PROJECT_VERSION)</string>
 			</dict>
 			<key>name</key>
 			<string>Release</string>

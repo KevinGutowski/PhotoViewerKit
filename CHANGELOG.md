@@ -1,13 +1,12 @@
 # Changelog
 
-## Unreleased (0.1.1)
+## 0.1.1 — 2026-12-04
 
 - Added edge-swipe dismissal that works while loading and after failures.
 - Added optional per-photo header subtitles; the count appears only by the filmstrip.
 - Aligned a lone Share toolbar button to the trailing edge.
 - Added native app-provided toolbar groups and overflow menus without duplicate sharing actions.
 - Kept the filmstrip, count, and caption stationary when toolbar safe-area insets change.
-
 - Keep the viewer closable while the opening image is loading or has failed.
 - Show an error and Retry action when a page fails to load.
 - Support local file URLs, base64 data URLs, and percent-encoded data URLs.
