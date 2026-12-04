@@ -88,7 +88,7 @@ public struct PhotoViewerLayout {
 /// Header typography for either built-in header style. Custom base fonts scale
 /// with Dynamic Type unless `scalesFontsForContentSizeCategory` is disabled.
 @MainActor
-public struct PhotoViewerHeaderAppearance {
+public struct PhotoViewerHeaderAppearance: Equatable {
     public var titleFont: UIFont?
     public var subtitleFont: UIFont?
     public var titleColor: UIColor?

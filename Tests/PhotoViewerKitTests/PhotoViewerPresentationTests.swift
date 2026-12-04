@@ -362,6 +362,82 @@ final class PhotoViewerPresentationTests: XCTestCase {
         }
     }
 
+    func testRepeatedBarUpdatesPreserveNativeItemsAndHeaderConfiguration() throws {
+        let gallery = PhotoViewerGalleryController()
+        gallery.loadViewIfNeeded()
+        func update(title: String = "Title", appearance: PhotoViewerHeaderAppearance = .init()) {
+            gallery.updateBars(title: title, subtitle: "Subtitle", headerStyle: .photos,
+                controls: .photos(), selection: 0, imageCount: 1,
+                shareURL: URL(string: "https://example.com/share")!, sharesImage: false, shareItems: nil,
+                externalURL: nil, externalActionTitle: "Open Original", externalActionSystemImage: "safari",
+                headerAppearance: appearance)
+        }
+        update()
+        let close = try XCTUnwrap(gallery.navigationItem.leftBarButtonItem)
+        let share = try XCTUnwrap(gallery.toolbarItems?.first)
+        let header = gallery.navigationItem.titleView as? UIButton
+        let configuration = header?.configuration
+        for _ in 0..<20 { update() }
+        XCTAssertTrue(gallery.navigationItem.leftBarButtonItem === close)
+        XCTAssertTrue(gallery.toolbarItems?.first === share)
+        if #available(iOS 26.0, *) {
+            XCTAssertEqual(header?.configuration, configuration)
+            update(title: "Updated", appearance: .init(titleFont: .systemFont(ofSize: 21)))
+            XCTAssertEqual(header?.configuration?.title, "Updated")
+            XCTAssertNotEqual(header?.configuration, configuration)
+        }
+    }
+
+    func testSwiftUIFullScreenCoverPublishesSelectionAndDismissal() async throws {
+        let state = SwiftUICoverState()
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
+        let items = [
+            PhotoViewerItem(url: URL(string: "https://example.com/cover-first.png")!, title: "First"),
+            PhotoViewerItem(url: URL(string: "https://example.com/cover-second.png")!, title: "Second")
+        ]
+        let host = UIHostingController(rootView: SwiftUICoverHarness(state: state, items: items, loader: { _ in image }))
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { host.dismiss(animated: false); window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(50))
+        do {
+            state.isPresented = true
+            try await Task.sleep(for: .milliseconds(500))
+            let cover = try XCTUnwrap(host.presentedViewController)
+            let nav = try XCTUnwrap(navigation(in: cover))
+            let gallery = try XCTUnwrap(nav.topViewController as? PhotoViewerGalleryController)
+            XCTAssertFalse(nav.isNavigationBarHidden)
+            XCTAssertFalse(nav.isToolbarHidden)
+            let header = try XCTUnwrap(gallery.navigationItem.titleView)
+            let share = try XCTUnwrap(gallery.toolbarItems?.first { $0.accessibilityLabel == "Share photo" })
+            XCTAssertTrue(share.isEnabled)
+            let next = try XCTUnwrap(allViews(gallery.view).compactMap { $0 as? UIButton }.first {
+                $0.accessibilityLabel?.contains("Photo 2 of 2") == true
+            })
+            // The package test runner has no UIApplicationMain to dispatch UIControl events.
+            for target in next.allTargets {
+                for action in next.actions(forTarget: target, forControlEvent: .touchUpInside) ?? [] {
+                    (target as? NSObject)?.perform(NSSelectorFromString(action), with: next)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(state.selection, 1)
+            XCTAssertTrue(gallery.navigationItem.titleView === header)
+            if #available(iOS 26.0, *) {
+                XCTAssertEqual((header as? UIButton)?.configuration?.title, "Second")
+            }
+            gallery.onDismissRequested?()
+            try await Task.sleep(for: .milliseconds(900))
+            XCTAssertFalse(state.isPresented)
+        }
+    }
+
     func testImageSharingDoesNotRequireAShareURL() async throws {
         let url = URL(string: "data:image/png;base64,unused")!
         let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
@@ -530,4 +606,27 @@ final class PhotoViewerPresentationTests: XCTestCase {
         XCTAssertEqual(fixed.font(font, style: .headline, traits: traits)?.pointSize, 18)
     }
 
+}
+
+
+@MainActor
+private final class SwiftUICoverState: ObservableObject {
+    @Published var isPresented = false
+    @Published var selection = 0
+}
+
+@MainActor
+private struct SwiftUICoverHarness: View {
+    @ObservedObject var state: SwiftUICoverState
+    let items: [PhotoViewerItem]
+    let loader: PhotoViewerImageLoader
+
+    var body: some View {
+        Color.clear
+            .fullScreenCover(isPresented: $state.isPresented) {
+                PhotoViewer(items: items, selection: $state.selection,
+                    onDismiss: { state.isPresented = false }, imageLoader: loader, sharesImage: true)
+            }
+            .transaction { $0.disablesAnimations = true }
+    }
 }
