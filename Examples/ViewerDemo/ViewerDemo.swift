@@ -91,11 +91,6 @@ struct ViewerDemo: View {
                         ))
                     }
                 }
-                Section {
-                    Text("Photos are bundled with the app. Slow loading and failures are simulated locally. Library, editing, and deletion actions demonstrate callbacks without changing your photo library.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
             }
             .navigationTitle("PhotoViewerKit")
             .fullScreenCover(isPresented: $showingCover) {
