@@ -294,9 +294,9 @@
 				<key>ONLY_ACTIVE_ARCH</key>
 				<string>YES</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.1.3</string>
+				<string>0.1.4</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>4</string>
+				<string>5</string>
 				<key>INFOPLIST_KEY_CFBundleShortVersionString</key>
 				<string>$(MARKETING_VERSION)</string>
 				<key>INFOPLIST_KEY_CFBundleVersion</key>
@@ -338,9 +338,9 @@
 				<key>ALWAYS_SEARCH_USER_PATHS</key>
 				<string>NO</string>
 				<key>MARKETING_VERSION</key>
-				<string>0.1.3</string>
+				<string>0.1.4</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>4</string>
+				<string>5</string>
 				<key>INFOPLIST_KEY_CFBundleShortVersionString</key>
 				<string>$(MARKETING_VERSION)</string>
 				<key>INFOPLIST_KEY_CFBundleVersion</key>
