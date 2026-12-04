@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fade the caption and photo count together with the filmstrip during interactive dismissal.
+
 ## 0.1.3 — 2026-12-04
 
 - Fix a SwiftUI full-screen cover freeze caused by repeatedly replacing unchanged header and toolbar configuration.

@@ -73,6 +73,64 @@ final class PhotoViewerPresentationTests: XCTestCase {
         XCTAssertEqual(zoom.frame, CGRect(origin: .zero, size: page.bounds.size))
     }
 
+    func testDismissalFadesCaptionAndCountWithFilmstripAndRestoresOnCancel() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 200)).image { _ in }
+        let items = (1...3).map { PhotoViewerItem(url: URL(fileURLWithPath: "/fade-\($0).png"), caption: "Caption") }
+        let surface = PhotoViewerGalleryView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        surface.imagePipeline = PhotoImagePipeline(loader: { _ in image })
+        surface.setMetadata(items)
+        let window = UIWindow(frame: surface.bounds)
+        let root = UIViewController()
+        root.view = surface
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { surface.prepareForRemoval(); window.isHidden = true }
+        let entered = expectation(description: "Gallery entrance completed")
+        surface.onEntranceCompleted = { entered.fulfill() }
+        let bridge = PhotoViewerChromeBridge()
+        surface.configure(images: items.map(\.url), selection: 0, sourceFrame: nil, chromeVisible: true,
+                          dismissRequest: 0, reduceMotion: true, chromeBridge: bridge)
+        surface.setPositionLabel(text: "1 of 3", accessibilityLabel: "Photo 1 of 3", visible: true)
+        surface.layoutIfNeeded()
+        await fulfillment(of: [entered], timeout: 3)
+        let strip = try XCTUnwrap(surface.subviews.first { String(describing: type(of: $0)).contains("FilmstripView") })
+        let caption = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "Caption" })
+        let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 3" })
+        let pan = DismissalTestPan()
+        let handler = NSSelectorFromString("handleDismissalPan:")
+        XCTAssertEqual(strip.alpha, 1)
+        XCTAssertEqual(caption.alpha, 1)
+        XCTAssertEqual(count.alpha, 1)
+        pan.phase = .began
+        surface.perform(handler, with: pan)
+
+        for distance: CGFloat in [70, 160, 20, 0] {
+            pan.phase = .changed
+            pan.offset.y = distance
+            surface.perform(handler, with: pan)
+            XCTAssertEqual(caption.alpha, strip.alpha, accuracy: 0.001)
+            XCTAssertEqual(count.alpha, strip.alpha, accuracy: 0.001)
+            if distance == 160 {
+                XCTAssertEqual(strip.alpha, 0)
+                XCTAssertTrue(caption.accessibilityElementsHidden)
+                XCTAssertTrue(count.accessibilityElementsHidden)
+            }
+        }
+
+        pan.offset.y = 160
+        surface.perform(handler, with: pan)
+        let restored = expectation(description: "Cancelled dismissal restores accessories")
+        surface.onDismissalInteractionChanged = { active in if !active { restored.fulfill() } }
+        pan.phase = .cancelled
+        surface.perform(handler, with: pan)
+        await fulfillment(of: [restored], timeout: 3)
+        XCTAssertEqual(strip.alpha, 1)
+        XCTAssertEqual(caption.alpha, 1)
+        XCTAssertEqual(count.alpha, 1)
+        XCTAssertFalse(caption.accessibilityElementsHidden)
+        XCTAssertFalse(count.accessibilityElementsHidden)
+    }
+
     func testFailedOpeningReportsFailureOffersRetryAndCloses() async throws {
         let url = URL(string: "https://example.com/failure.png")!
         let failure = expectation(description: "Failure reported")
@@ -609,6 +667,19 @@ final class PhotoViewerPresentationTests: XCTestCase {
 
 }
 
+
+@MainActor
+private final class DismissalTestPan: UIPanGestureRecognizer {
+    var phase: UIGestureRecognizer.State = .possible
+    var offset = CGPoint.zero
+    override var state: UIGestureRecognizer.State {
+        get { phase }
+        set { phase = newValue }
+    }
+    override func translation(in view: UIView?) -> CGPoint { offset }
+    override func velocity(in view: UIView?) -> CGPoint { .zero }
+    override func location(in view: UIView?) -> CGPoint { CGPoint(x: 150, y: 300) }
+}
 
 @MainActor
 private final class SwiftUICoverState: ObservableObject {
