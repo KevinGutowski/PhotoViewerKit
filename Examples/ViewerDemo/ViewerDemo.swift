@@ -67,7 +67,7 @@ struct ViewerDemo: View {
                         present(PhotoViewerController(items: items, sharesImage: true,
                             layoutProvider: { context in
                                 .init(overlayController: DemoOverlayController(context: context),
-                                      showsHeader: false)
+                                      showsHeader: false, accessoryBottomInset: 64)
                             }))
                     }
                 }
@@ -101,7 +101,7 @@ struct ViewerDemo: View {
                     Button("Data URL") {
                         if let data = try? Data(contentsOf: photoURL("forest")),
                            let url = URL(string: "data:image/jpeg;base64," + data.base64EncodedString()) {
-                            present(PhotoViewerController(images: [url], title: "Data URL", sharesImage: true, layout: .navigationBar))
+                            present(PhotoViewerController(images: [url], title: "Data URL", sharesImage: true))
                         }
                     }
                     Button("Empty gallery") {
@@ -113,13 +113,13 @@ struct ViewerDemo: View {
                         present(PhotoViewerController(
                             items: [PhotoViewerItem(url: URL(string: "https://example.com/custom-image")!,
                                                     title: "Custom loader", caption: "Supplied by the app")],
-                            imageLoader: { _ in try sampleImage() }, sharesImage: true, layout: .navigationBar
+                            imageLoader: { _ in try sampleImage() }, sharesImage: true
                         ))
                     }
                     Button("Share original file and caption") {
                         present(PhotoViewerController(
                             items: items,
-                            shareItems: { item in [item.url, item.caption ?? ""] }, layout: .navigationBar
+                            shareItems: { item in [item.url, item.caption ?? ""] }
                         ))
                     }
                 }
@@ -128,7 +128,7 @@ struct ViewerDemo: View {
             .fullScreenCover(isPresented: $showingCover) {
                 PhotoViewer(items: items, selection: $selection, onDismiss: {
                     showingCover = false
-                }, sharesImage: true, layout: .navigationBar)
+                }, sharesImage: true)
             }
             .transaction { $0.disablesAnimations = true }
         }
@@ -277,8 +277,8 @@ private final class DemoOverlayController: UIViewController {
         NSLayoutConstraint.activate([
             close.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
             close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            share.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
-            share.topAnchor.constraint(equalTo: close.topAnchor),
+            share.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            share.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
             share.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             close.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         ])

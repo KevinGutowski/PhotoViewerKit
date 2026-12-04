@@ -431,7 +431,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release changes.
 
 Open [ViewerDemo.xcodeproj](Examples/ViewerDemo/ViewerDemo.xcodeproj), choose the **ViewerDemo** scheme, and run on an iPhone or Simulator. Select your development team to run on a physical device. [View the example menu](Docs/Screenshots/demo-index.png).
 
-The demo includes paging, zoom, dismissal, captions, sharing, SwiftUI presentation, custom loading, local files, data URLs, and simulated slow or failed requests with retry. Its sample photos are bundled, so the gallery works offline. Share appears at the top right except in the Photos-style toolbar examples.
+The demo includes paging, zoom, dismissal, captions, sharing, SwiftUI presentation, custom loading, local files, data URLs, and simulated slow or failed requests with retry. Its sample photos are bundled, so the gallery works offline.
 
 Sample photographs are from [Lorem Picsum](https://picsum.photos/), photo IDs 10, 29, and 42.
 
