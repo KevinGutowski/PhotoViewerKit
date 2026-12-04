@@ -58,7 +58,8 @@ public struct PhotoViewerControls: Equatable, Sendable {
 /// image's global frame to animate between the source and the viewer.
 @MainActor
 public struct PhotoViewer: View {
-    public let images: [URL]
+    public var images: [URL] { items.map(\.url) }
+    public let items: [PhotoViewerItem]
     @Binding public var selection: Int
     public let title: String
     public let headerStyle: PhotoViewerHeaderStyle
@@ -69,6 +70,13 @@ public struct PhotoViewer: View {
     public let externalActionTitle: String
     public let externalActionSystemImage: String
     public let onDismiss: (() -> Void)?
+    public let imageLoader: PhotoViewerImageLoader?
+    public let onLoadFailure: ((URL, any Error) -> Void)?
+    public let sharesImage: Bool
+    public let shareItems: ((PhotoViewerItem) -> [Any])?
+    public let moreMenu: PhotoViewerMenuProvider?
+    public let toolbar: PhotoViewerToolbarProvider?
+    @State private var imagePipeline: PhotoImagePipeline
 
     @Environment(\.dismiss) private var environmentDismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -88,10 +96,52 @@ public struct PhotoViewer: View {
         externalURL: URL? = nil,
         externalActionTitle: String = "Open Original",
         externalActionSystemImage: String = "safari",
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        imageLoader: PhotoViewerImageLoader? = nil,
+        onLoadFailure: ((URL, any Error) -> Void)? = nil,
+        sharesImage: Bool = false,
+        shareItems: ((PhotoViewerItem) -> [Any])? = nil,
+        moreMenu: PhotoViewerMenuProvider? = nil,
+        toolbar: PhotoViewerToolbarProvider? = nil
     ) {
-        self.images = images
+        self.init(
+            items: images.map { PhotoViewerItem(url: $0) }, selection: selection,
+            title: title, headerStyle: headerStyle, controls: controls,
+            sourceFrame: sourceFrame, shareURL: shareURL, externalURL: externalURL,
+            externalActionTitle: externalActionTitle, externalActionSystemImage: externalActionSystemImage,
+            onDismiss: onDismiss, imageLoader: imageLoader, onLoadFailure: onLoadFailure,
+            sharesImage: sharesImage, shareItems: shareItems, moreMenu: moreMenu, toolbar: toolbar
+        )
+    }
+
+    public init(
+        items: [PhotoViewerItem],
+        selection: Binding<Int>,
+        title: String = "",
+        headerStyle: PhotoViewerHeaderStyle = .photos,
+        controls: PhotoViewerControls? = nil,
+        sourceFrame: CGRect? = nil,
+        shareURL: URL? = nil,
+        externalURL: URL? = nil,
+        externalActionTitle: String = "Open Original",
+        externalActionSystemImage: String = "safari",
+        onDismiss: (() -> Void)? = nil,
+        imageLoader: PhotoViewerImageLoader? = nil,
+        onLoadFailure: ((URL, any Error) -> Void)? = nil,
+        sharesImage: Bool = false,
+        shareItems: ((PhotoViewerItem) -> [Any])? = nil,
+        moreMenu: PhotoViewerMenuProvider? = nil,
+        toolbar: PhotoViewerToolbarProvider? = nil
+    ) {
+        self.items = items
         self._selection = selection
+        self.imageLoader = imageLoader
+        self.onLoadFailure = onLoadFailure
+        self.sharesImage = sharesImage
+        self.shareItems = shareItems
+        self.moreMenu = moreMenu
+        self.toolbar = toolbar
+        self._imagePipeline = State(initialValue: imageLoader.map { PhotoImagePipeline(loader: $0) } ?? .shared)
         self.title = title
         self.headerStyle = headerStyle
         self.controls = controls ?? .photos(externalSystemImage: externalActionSystemImage)
@@ -106,6 +156,13 @@ public struct PhotoViewer: View {
     public var body: some View {
         PhotoViewerHost(
             images: images,
+            items: items,
+            imagePipeline: imagePipeline,
+            onLoadFailure: onLoadFailure,
+            sharesImage: sharesImage,
+            shareItems: shareItems,
+            moreMenu: moreMenu,
+            toolbar: toolbar,
             selection: $selection,
             title: title,
             headerStyle: headerStyle,
@@ -129,19 +186,24 @@ public struct PhotoViewer: View {
             onDismissed: completeDismissal
         )
         .ignoresSafeArea()
+        .presentationBackground(.clear)
         .accessibilityAction(.escape) { dismissRequest &+= 1 }
         .onChange(of: images) { _, images in
-            selection = min(selection, max(0, images.count - 1))
+            selection = min(max(selection, 0), max(0, images.count - 1))
         }
     }
 
     /// Caches an already decoded source image for the opening transition.
     public static func prime(_ image: UIImage, for url: URL) {
-        guard let cgImage = image.cgImage else { return }
-        PhotoImmediateCache.shared.insertFallback(
-            DecodedPhoto(image: cgImage),
-            for: url
-        )
+        PhotoImagePipeline.shared.prime(image, for: url)
+    }
+
+    /// Loads and caches an image using the default loader, propagating any failure.
+    @discardableResult
+    public static func prime(_ url: URL) async throws -> UIImage {
+        let image = try await PhotoImagePipeline.shared.image(for: url)
+        try Task.checkCancellation()
+        return image
     }
 
     private func toggleChrome() {
@@ -165,6 +227,13 @@ public struct PhotoViewer: View {
 
 private struct PhotoViewerHost: UIViewControllerRepresentable {
     let images: [URL]
+    let items: [PhotoViewerItem]
+    let imagePipeline: PhotoImagePipeline
+    let onLoadFailure: ((URL, any Error) -> Void)?
+    let sharesImage: Bool
+    let shareItems: ((PhotoViewerItem) -> [Any])?
+    let moreMenu: PhotoViewerMenuProvider?
+    let toolbar: PhotoViewerToolbarProvider?
     @Binding var selection: Int
     let title: String
     let headerStyle: PhotoViewerHeaderStyle
@@ -197,13 +266,27 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
             galleryController: galleryController
         )
         context.coordinator.updateCallbacks(from: self)
+        galleryController.galleryView.imagePipeline = imagePipeline
+        galleryController.galleryView.onLoadFailure = onLoadFailure
+        galleryController.galleryView.setMetadata(items)
         galleryController.updateBars(
-            title: title,
+            title: items.indices.contains(selection) ? items[selection].title ?? title : title,
+            subtitle: items.indices.contains(selection) ? items[selection].subtitle : nil,
             headerStyle: headerStyle,
             controls: controls,
             selection: selection,
             imageCount: images.count,
             shareURL: shareURL,
+            sharesImage: sharesImage,
+            shareItems: shareItems.flatMap { provider in
+                items.indices.contains(selection) ? { provider(items[selection]) } : nil
+            },
+            moreMenu: moreMenu.flatMap { provider in
+                items.indices.contains(selection) ? { [weak galleryController] in provider(items[selection], galleryController?.galleryView.selectedImage) } : nil
+            },
+            toolbar: toolbar.flatMap { provider in
+                items.indices.contains(selection) ? { [weak galleryController] in provider(items[selection], galleryController?.galleryView.selectedImage) } : nil
+            },
             externalURL: externalURL,
             externalActionTitle: externalActionTitle,
             externalActionSystemImage: externalActionSystemImage
@@ -231,13 +314,27 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
     ) {
         context.coordinator.updateCallbacks(from: self)
         let galleryController = navigationController.galleryController
+        galleryController.galleryView.imagePipeline = imagePipeline
+        galleryController.galleryView.onLoadFailure = onLoadFailure
+        galleryController.galleryView.setMetadata(items)
         galleryController.updateBars(
-            title: title,
+            title: items.indices.contains(selection) ? items[selection].title ?? title : title,
+            subtitle: items.indices.contains(selection) ? items[selection].subtitle : nil,
             headerStyle: headerStyle,
             controls: controls,
             selection: selection,
             imageCount: images.count,
             shareURL: shareURL,
+            sharesImage: sharesImage,
+            shareItems: shareItems.flatMap { provider in
+                items.indices.contains(selection) ? { provider(items[selection]) } : nil
+            },
+            moreMenu: moreMenu.flatMap { provider in
+                items.indices.contains(selection) ? { [weak galleryController] in provider(items[selection], galleryController?.galleryView.selectedImage) } : nil
+            },
+            toolbar: toolbar.flatMap { provider in
+                items.indices.contains(selection) ? { [weak galleryController] in provider(items[selection], galleryController?.galleryView.selectedImage) } : nil
+            },
             externalURL: externalURL,
             externalActionTitle: externalActionTitle,
             externalActionSystemImage: externalActionSystemImage
@@ -291,6 +388,9 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
         ) {
             self.view = view
             self.galleryController = galleryController
+            view.onImageLoaded = { [weak galleryController] in
+                galleryController?.refreshSharing()
+            }
             view.onSelectionChanged = { [weak self] index in
                 guard let self, self.selection.wrappedValue != index else { return }
                 self.selection.wrappedValue = index
@@ -313,6 +413,8 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
         }
 
         func disconnect() {
+            view?.onImageLoaded = nil
+            view?.onLoadFailure = nil
             view?.onSelectionChanged = nil
             view?.onEntranceCompleted = nil
             view?.onSingleTap = nil
@@ -326,7 +428,7 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
 }
 
 @MainActor
-private final class PhotoViewerChromeBridge {
+final class PhotoViewerChromeBridge {
     private weak var navigationController: PhotoViewerNavigationController?
     private weak var navigationBar: UIView?
     private var visible = false
@@ -393,7 +495,7 @@ private final class PhotoViewerChromeBridge {
     }
 }
 
-private final class PhotoViewerNavigationController: UINavigationController {
+final class PhotoViewerNavigationController: UINavigationController {
     let galleryController: PhotoViewerGalleryController
     private weak var footerPresentationView: UIView?
 
@@ -534,7 +636,7 @@ private final class PhotoViewerNavigationController: UINavigationController {
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 }
 
-private final class PhotoViewerGalleryController: UIViewController {
+final class PhotoViewerGalleryController: UIViewController {
     let galleryView = PhotoViewerGalleryView()
     var onDismissRequested: (() -> Void)?
 
@@ -582,6 +684,11 @@ private final class PhotoViewerGalleryController: UIViewController {
         action: #selector(openExternalURL)
     )
     private var shareURL: URL?
+    private var sharesImage = false
+    private var shareItems: (() -> [Any])?
+    private var menuProvider: (() -> UIMenu?)?
+    private var toolbarProvider: (() -> PhotoViewerToolbar)?
+    private var activeControls = PhotoViewerControls()
     private var externalURL: URL?
     private var externalActionTitle = "Open Original"
     private var externalActionSystemImage = "safari"
@@ -605,24 +712,34 @@ private final class PhotoViewerGalleryController: UIViewController {
 
     func updateBars(
         title: String,
+        subtitle: String? = nil,
         headerStyle: PhotoViewerHeaderStyle,
         controls: PhotoViewerControls,
         selection: Int,
         imageCount: Int,
         shareURL: URL?,
+        sharesImage: Bool,
+        shareItems: (() -> [Any])?,
+        moreMenu: (() -> UIMenu?)? = nil,
+        toolbar: (() -> PhotoViewerToolbar)? = nil,
         externalURL: URL?,
         externalActionTitle: String,
         externalActionSystemImage: String
     ) {
         self.shareURL = shareURL
+        self.sharesImage = sharesImage
+        self.shareItems = shareItems
+        self.menuProvider = moreMenu
+        self.toolbarProvider = toolbar
+        activeControls = controls
         self.externalURL = externalURL
         self.externalActionTitle = externalActionTitle
         self.externalActionSystemImage = externalActionSystemImage
         let currentPosition = imageCount == 0 ? 0 : selection + 1
         let position = "Photo \(currentPosition) of \(imageCount)"
         updateNavigationItems(controls: controls)
-        if controls.showsHeader {
-            updateHeader(title: title, subtitle: position, style: headerStyle)
+        if controls.showsHeader && (!title.isEmpty || !(subtitle?.isEmpty ?? true)) {
+            updateHeader(title: title, subtitle: subtitle ?? "", style: headerStyle)
         } else {
             navigationItem.title = nil
             if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
@@ -668,13 +785,13 @@ private final class PhotoViewerGalleryController: UIViewController {
 
                 var configuration = glassTitleButton.configuration ?? .glass()
                 configuration.title = title
-                configuration.subtitle = subtitle
+                configuration.subtitle = subtitle.isEmpty ? nil : subtitle
                 glassTitleButton.configuration = configuration
-                glassTitleButton.accessibilityLabel = "\(title), \(subtitle)"
+                glassTitleButton.accessibilityLabel = [title, subtitle].filter { !$0.isEmpty }.joined(separator: ", ")
             case .system:
                 navigationItem.titleView = nil
                 navigationItem.title = title
-                navigationItem.subtitle = subtitle
+                navigationItem.subtitle = subtitle.isEmpty ? nil : subtitle
             }
         } else {
             navigationItem.title = nil
@@ -687,10 +804,23 @@ private final class PhotoViewerGalleryController: UIViewController {
         onDismissRequested?()
     }
 
+    override func accessibilityPerformEscape() -> Bool {
+        onDismissRequested?()
+        return true
+    }
+
+    func activityItems() -> [Any] {
+        if let shareItems { return shareItems() }
+        if sharesImage, let image = galleryView.selectedImage { return [image] }
+        if let shareURL { return [shareURL] }
+        return []
+    }
+
     @objc private func sharePhoto() {
-        guard let shareURL else { return }
+        let items = activityItems()
+        guard !items.isEmpty else { return }
         let activityController = UIActivityViewController(
-            activityItems: [shareURL],
+            activityItems: items,
             applicationActivities: nil
         )
         activityController.popoverPresentationController?.barButtonItem = shareItem
@@ -702,18 +832,33 @@ private final class PhotoViewerGalleryController: UIViewController {
         UIApplication.shared.open(externalURL)
     }
 
+    func refreshSharing() {
+        shareItem.isEnabled = shareItems != nil || shareURL != nil || (sharesImage && galleryView.selectedImage != nil)
+        updateToolbarItems(controls: activeControls)
+        updateMoreMenu(controls: activeControls)
+    }
+
     private func updateToolbarItems(controls: PhotoViewerControls) {
         var items: [UIBarButtonItem] = []
         let shareImage = controls.shareSystemImage.flatMap { UIImage(systemName: $0) }
         let externalImage = controls.externalSystemImage.flatMap { UIImage(systemName: $0) }
-        if shareURL != nil, let shareImage {
+        shareItem.isEnabled = shareItems != nil || shareURL != nil || (sharesImage && galleryView.selectedImage != nil)
+        let custom = toolbarProvider?()
+        if shareURL != nil || sharesImage || shareItems != nil, let shareImage {
+            if custom == nil && (externalURL == nil || externalImage == nil) {
+                items.append(UIBarButtonItem(systemItem: .flexibleSpace))
+            }
             shareItem.image = shareImage
             items.append(shareItem)
         }
-        if externalURL != nil, externalImage != nil {
-            items.append(UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil))
+        if let custom {
+            items.append(UIBarButtonItem(systemItem: .flexibleSpace))
+            items.append(contentsOf: custom.centerItems)
+            items.append(UIBarButtonItem(systemItem: .flexibleSpace))
+            items.append(contentsOf: custom.trailingItems)
         }
         if externalURL != nil, let externalImage {
+            if custom == nil { items.append(UIBarButtonItem(systemItem: .flexibleSpace)) }
             openItem.image = externalImage
             items.append(openItem)
         }
@@ -721,30 +866,13 @@ private final class PhotoViewerGalleryController: UIViewController {
     }
 
     private func updateMoreMenu(controls: PhotoViewerControls) {
-        var actions: [UIMenuElement] = []
-        if shareURL != nil, let name = controls.shareSystemImage {
-            actions.append(
-                UIAction(title: "Share Photo", image: UIImage(systemName: name)) { [weak self] _ in
-                    self?.sharePhoto()
-                }
-            )
-        }
-        if externalURL != nil, let name = controls.externalSystemImage {
-            actions.append(
-                UIAction(
-                    title: externalActionTitle,
-                    image: UIImage(systemName: name)
-                ) { [weak self] _ in
-                    self?.openExternalURL()
-                }
-            )
-        }
-        moreItem.menu = actions.isEmpty ? nil : UIMenu(children: actions)
-        moreItem.isHidden = actions.isEmpty
-        if actions.isEmpty {
-            navigationItem.rightBarButtonItem = nil
-        }
+        let menu = menuProvider?()
+        moreItem.menu = menu
+        let hasActions = !(menu?.children.isEmpty ?? true)
+        moreItem.isHidden = !hasActions
+        navigationItem.rightBarButtonItem = hasActions && controls.moreSystemImage != nil ? moreItem : nil
     }
+
 }
 
 private final class PhotoViewerTitleSubtitleView: UIView {
@@ -875,12 +1003,26 @@ private final class PhotosStylePagingScrollView: UIScrollView {
 }
 
 @MainActor
-private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onSelectionChanged: ((Int) -> Void)?
     var onEntranceCompleted: (() -> Void)?
     var onSingleTap: (() -> Void)?
     var onDismissalInteractionChanged: ((Bool) -> Void)?
     var onDismissed: (() -> Void)?
+    var onLoadFailure: ((URL, any Error) -> Void)?
+    var onImageLoaded: (() -> Void)?
+    var imagePipeline = PhotoImagePipeline.shared
+    private var items: [PhotoViewerItem] = []
+    var selectedImage: UIImage? { currentPage?.image }
+    private let captionLabel: UILabel = {
+        let label = UILabel()
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .white
+        label.numberOfLines = 3
+        label.textAlignment = .center
+        return label
+    }()
 
     private let backdropView = UIView()
     private let pagingScrollView = PhotosStylePagingScrollView()
@@ -907,7 +1049,9 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     private var lastDismissRequest = 0
     private var entranceStarted = false
     private var entranceCompleted = false
+    private var loadingEntranceTask: Task<Void, Never>?
     private var isDismissing = false
+    private var edgeDismissalActive = false
     private var isLayingOut = false
     private var scrubberIsDriving = false
     private var pendingPageIndex: Int?
@@ -939,6 +1083,13 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         recognizer.delegate = self
         recognizer.cancelsTouchesInView = false
         recognizer.maximumNumberOfTouches = 1
+        return recognizer
+    }()
+
+    private lazy var edgeDismissalPan: UIScreenEdgePanGestureRecognizer = {
+        let recognizer = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgeDismissal(_:)))
+        recognizer.edges = .left
+        recognizer.delegate = self
         return recognizer
     }()
 
@@ -977,8 +1128,11 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         }
         addSubview(scrubber)
         addSubview(positionLabel)
+        addSubview(captionLabel)
         pagingScrollView.addGestureRecognizer(dismissalPan)
         pagingScrollView.addGestureRecognizer(dismissalPinch)
+        addGestureRecognizer(edgeDismissalPan)
+        pagingScrollView.panGestureRecognizer.require(toFail: edgeDismissalPan)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -995,6 +1149,8 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
         isLayingOut = true
+        let dismissalEdge: UIRectEdge = effectiveUserInterfaceLayoutDirection == .rightToLeft ? .right : .left
+        if edgeDismissalPan.edges != dismissalEdge { edgeDismissalPan.edges = dismissalEdge }
         backdropView.frame = bounds
         let stride = pageStride
         // Native paging advances by the scroll view's bounds width. Include
@@ -1021,23 +1177,25 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         if #available(iOS 26.0, *) {
             footerControlHeight = 48
             footerSafeAreaOverlap = 6
-            filmstripGap = 12
+            filmstripGap = 18
         } else {
             footerControlHeight = 44
             footerSafeAreaOverlap = 0
             filmstripGap = 8
         }
-        let scrubberBottom = deviceBottomInset
-            + footerControlHeight
-            - footerSafeAreaOverlap
-            + filmstripGap
-        scrubber.frame = CGRect(x: 0, y: bounds.height - scrubberBottom - 30, width: bounds.width, height: 30)
-        positionLabel.frame = CGRect(
-            x: 0,
-            y: scrubber.frame.maxY + 10,
-            width: bounds.width,
-            height: 20
-        )
+        // A navigation controller adds its toolbar to this view's safe area
+        // after presentation and selection updates. Use the window's device
+        // inset so those bar updates cannot move the filmstrip or caption.
+        let footerTop = bounds.height - deviceBottomInset - footerControlHeight + footerSafeAreaOverlap
+        let countHeight = ceil(positionLabel.font.lineHeight)
+        let countSpace = positionLabelEnabled ? countHeight + 10 : 0
+        scrubber.frame = CGRect(x: 4, y: footerTop - filmstripGap - countSpace - 32,
+                                width: max(0, bounds.width - 8), height: 32)
+        positionLabel.frame = CGRect(x: 0, y: scrubber.frame.maxY + 10,
+                                     width: bounds.width, height: countHeight)
+        let captionSize = captionLabel.sizeThatFits(CGSize(width: bounds.width - 40, height: 120))
+        captionLabel.frame = CGRect(x: 20, y: scrubber.frame.minY - captionSize.height - 16,
+                                    width: bounds.width - 40, height: captionSize.height)
         isLayingOut = false
         updatePagingParallax()
         startEntranceIfPossible()
@@ -1046,8 +1204,26 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     func setPositionLabel(text: String, accessibilityLabel: String, visible: Bool) {
         positionLabel.text = text
         positionLabel.accessibilityLabel = accessibilityLabel
+        if positionLabelEnabled != visible { setNeedsLayout() }
         positionLabelEnabled = visible
         updatePositionLabelAlpha(animated: false)
+    }
+
+    func setMetadata(_ items: [PhotoViewerItem]) {
+        self.items = items
+        updateMetadata()
+    }
+
+    private func updateMetadata() {
+        let item = items.indices.contains(selectedIndex) ? items[selectedIndex] : nil
+        captionLabel.text = item?.caption
+        for (index, page) in pages {
+            page.zoomView.accessibilityLabel = items.indices.contains(index)
+                ? items[index].accessibilityLabel ?? items[index].caption ?? "Photo \(index + 1) of \(images.count)"
+                : "Photo \(index + 1) of \(images.count)"
+        }
+        scrubber.setAccessibilityLabels(items.map { $0.accessibilityLabel ?? $0.caption })
+        setNeedsLayout()
     }
 
     func configure(
@@ -1087,6 +1263,9 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     func prepareForRemoval() {
+        loadingEntranceTask?.cancel()
+        loadingEntranceTask = nil
+        if imagePipeline !== PhotoImagePipeline.shared { imagePipeline.cancel() }
         dismissalTransition?.stop()
         dismissalTransition = nil
         currentAnimator?.stopAnimation(true)
@@ -1133,6 +1312,8 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     private func rebuildPages(images: [URL], selection: Int) {
+        loadingEntranceTask?.cancel()
+        loadingEntranceTask = nil
         loadTasks.values.forEach { $0.cancel() }
         loadTasks.removeAll()
         pages.values.forEach { $0.removeFromSuperview() }
@@ -1145,6 +1326,11 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
 
         for index in images.indices {
             let page = PhotoViewerPageView()
+            page.onRetry = { [weak self] in
+                self?.pages[index]?.isLoadFailed = false
+                self?.loadImage(at: index)
+                self?.scrubber.retryThumbnail(at: index)
+            }
             page.zoomView.onZoomChange = { [weak self, weak page] zoomed in
                 guard let self, self.pages[self.selectedIndex] === page else { return }
                 self.pagingScrollView.isScrollEnabled = !zoomed
@@ -1158,7 +1344,9 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             pages[index] = page
         }
 
+        scrubber.imagePipeline = imagePipeline
         scrubber.setImages(images, selectedIndex: selectedIndex)
+        updateMetadata()
         setNeedsLayout()
         layoutIfNeeded()
         loadImages(around: selectedIndex)
@@ -1175,21 +1363,37 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         guard images.indices.contains(index),
               let page = pages[index],
               page.image == nil,
+              !page.isLoadFailed,
               loadTasks[index] == nil
         else { return }
 
         let url = images[index]
-        if let cached = PhotoImmediateCache.shared.photo(for: url) {
-            page.setImage(UIImage(cgImage: cached.image))
+        if let cached = imagePipeline.cachedImage(for: url) {
+            page.setImage(cached)
             startEntranceIfPossible()
+            onImageLoaded?()
             return
         }
-
+        page.setLoading()
+        let pipeline = imagePipeline
         loadTasks[index] = Task { [weak self, weak page] in
-            defer { self?.loadTasks[index] = nil }
-            guard let photo = try? await PhotoLoader.load(url), !Task.isCancelled else { return }
-            page?.setImage(UIImage(cgImage: photo.image))
-            self?.startEntranceIfPossible()
+            let image: UIImage
+            do {
+                image = try await pipeline.image(for: url)
+                try Task.checkCancellation()
+            } catch {
+                guard !Task.isCancelled, let self, let page, self.pages[index] === page else { return }
+                self.loadTasks[index] = nil
+                page.setFailed()
+                if index == self.selectedIndex { self.showLoadingPresentation() }
+                self.onLoadFailure?(url, error)
+                return
+            }
+            guard !Task.isCancelled, let self, let page, self.pages[index] === page else { return }
+            self.loadTasks[index] = nil
+            page.setImage(image)
+            self.startEntranceIfPossible()
+            self.onImageLoaded?()
         }
     }
 
@@ -1197,11 +1401,26 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         guard !entranceStarted,
               window != nil,
               bounds.width > 1,
-              bounds.height > 1,
-              let page = currentPage,
-              let image = page.image
+              bounds.height > 1
         else { return }
 
+        guard let page = currentPage, let image = page.image else {
+            // Present the backdrop and loading state immediately. Allow a short
+            // grace period for a source-image transition before showing controls.
+            backdropView.alpha = 1
+            if images.isEmpty || currentPage?.isLoadFailed == true {
+                showLoadingPresentation()
+            } else if loadingEntranceTask == nil {
+                loadingEntranceTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    self?.showLoadingPresentation()
+                }
+            }
+            return
+        }
+
+        loadingEntranceTask?.cancel()
+        loadingEntranceTask = nil
         entranceStarted = true
         layoutIfNeeded()
         let destination = aspectFitRect(for: image.size, in: bounds)
@@ -1247,6 +1466,18 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         onEntranceCompleted?()
     }
 
+    private func showLoadingPresentation() {
+        guard !entranceStarted, !isDismissing else { return }
+        loadingEntranceTask?.cancel()
+        loadingEntranceTask = nil
+        entranceStarted = true
+        entranceCompleted = true
+        backdropView.alpha = 1
+        scrubber.setChromeVisible(chromeVisible && !currentPageIsZoomed, animated: !reduceMotion)
+        onEntranceCompleted?()
+        updatePositionLabelAlpha(animated: !reduceMotion)
+    }
+
     private func updatePositionLabelAlpha(animated: Bool) {
         let isVisible = entranceCompleted
             && chromeVisible
@@ -1256,6 +1487,8 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         let targetAlpha: CGFloat = isVisible ? 1 - progress : 0
         positionLabel.accessibilityElementsHidden = targetAlpha <= 0.01
         let changes = { self.positionLabel.alpha = targetAlpha }
+        captionLabel.alpha = chromeVisible && entranceCompleted && !currentPageIsZoomed ? 1 - progress : 0
+        captionLabel.accessibilityElementsHidden = captionLabel.alpha <= 0.01
         if animated {
             UIView.animate(withDuration: 0.16, animations: changes)
         } else {
@@ -1290,6 +1523,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         scrubberIsDriving = true
         let previous = selectedIndex
         selectedIndex = index
+        updateMetadata()
         updatePositionLabelSelection()
         updatePageAccessibility()
         pages[previous]?.zoomView.resetZoom(animated: false)
@@ -1389,6 +1623,7 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         guard index != selectedIndex else { return }
         let previous = selectedIndex
         selectedIndex = index
+        updateMetadata()
         updatePositionLabelSelection()
         updatePageAccessibility()
         pages[previous]?.zoomView.resetZoom(animated: false)
@@ -1419,7 +1654,12 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard entranceCompleted,
+        if gestureRecognizer === edgeDismissalPan {
+            // UIScreenEdgePanGestureRecognizer owns edge and direction intent.
+            // It can ask permission before reporting nonzero pan velocity.
+            return !isDismissing && !edgeDismissalActive && currentAnimator == nil
+        }
+        guard !edgeDismissalActive, entranceCompleted,
               !isDismissing,
               let candidateIndex = dismissalFocusIndex,
               let candidatePage = pages[candidateIndex],
@@ -1449,6 +1689,10 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === edgeDismissalPan {
+            return otherGestureRecognizer === pagingScrollView.panGestureRecognizer
+                || pages.values.contains { otherGestureRecognizer === $0.zoomView.panGestureRecognizer }
+        }
         if gestureRecognizer === dismissalPan {
             if otherGestureRecognizer === pagingScrollView.panGestureRecognizer {
                 return true
@@ -1463,6 +1707,73 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
             }
         }
         return false
+    }
+
+    @objc private func handleEdgeDismissal(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        let direction: CGFloat = recognizer.edges == .right ? -1 : 1
+        updateEdgeDismissal(
+            state: recognizer.state,
+            translation: recognizer.translation(in: self).x * direction,
+            velocity: recognizer.velocity(in: self).x * direction,
+            direction: direction
+        )
+    }
+
+    // The edge gesture owns the presentation rather than an image snapshot, so
+    // it remains available before an image loads and after a request fails.
+    func updateEdgeDismissal(
+        state: UIGestureRecognizer.State, translation: CGFloat, velocity: CGFloat, direction: CGFloat = 1
+    ) {
+        switch state {
+        case .began:
+            guard !isDismissing, !edgeDismissalActive, currentAnimator == nil else { return }
+            showLoadingPresentation()
+            edgeDismissalActive = true
+            pagingScrollView.isScrollEnabled = false
+            onDismissalInteractionChanged?(true)
+            applyEdgeDismissal(translation: translation, direction: direction)
+        case .changed:
+            guard edgeDismissalActive else { return }
+            applyEdgeDismissal(translation: translation, direction: direction)
+        case .ended, .cancelled, .failed:
+            guard edgeDismissalActive else { return }
+            let finish = state == .ended && velocity >= 0
+                && (translation > bounds.width * 0.22 || (translation > 10 && velocity > 600))
+            finishEdgeDismissal(completed: finish, direction: direction)
+        default:
+            break
+        }
+    }
+
+    private func applyEdgeDismissal(translation: CGFloat, direction: CGFloat) {
+        let progress = min(max(translation / max(bounds.width, 1), 0), 1)
+        transform = reduceMotion ? .identity : CGAffineTransform(translationX: max(0, translation) * direction, y: 0)
+        alpha = 1 - progress
+        chromeBridge?.setDismissal(active: true, progress: progress)
+    }
+
+    private func finishEdgeDismissal(completed: Bool, direction: CGFloat) {
+        isDismissing = completed
+        let animator = UIViewPropertyAnimator(duration: reduceMotion ? 0.12 : 0.22, dampingRatio: 1) {
+            self.transform = completed && !self.reduceMotion
+                ? CGAffineTransform(translationX: self.bounds.width * direction, y: 0) : .identity
+            self.alpha = completed ? 0 : 1
+            self.chromeBridge?.setDismissal(active: true, progress: completed ? 1 : 0)
+        }
+        currentAnimator = animator
+        animator.addCompletion { [weak self] _ in
+            guard let self else { return }
+            self.currentAnimator = nil
+            self.edgeDismissalActive = false
+            if completed {
+                self.onDismissed?()
+            } else {
+                self.pagingScrollView.isScrollEnabled = !self.currentPageIsZoomed
+                self.chromeBridge?.setDismissal(active: false, progress: 0)
+                self.onDismissalInteractionChanged?(false)
+            }
+        }
+        animator.startAnimation()
     }
 
     @objc private func handleDismissalPan(_ recognizer: UIPanGestureRecognizer) {
@@ -1840,7 +2151,19 @@ private final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGest
     }
 
     private func beginProgrammaticDismissal() {
-        guard entranceCompleted, !isDismissing, let page = currentPage else { return }
+        guard !isDismissing else { return }
+        guard entranceCompleted, let page = currentPage, page.image != nil else {
+            isDismissing = true
+            loadingEntranceTask?.cancel()
+            currentAnimator?.stopAnimation(true)
+            currentAnimator = nil
+            let finish = { [weak self] in self?.onDismissed?() }
+            UIView.animate(withDuration: reduceMotion ? 0 : 0.15, animations: {
+                self.alpha = 0
+                self.chromeBridge?.setDismissal(active: true, progress: 1)
+            }, completion: { _ in finish() })
+            return
+        }
         isolateDismissalPage(page)
         interactiveDismissalPage = page
         interactiveDismissalSettlingIndex = selectedIndex
@@ -1909,6 +2232,9 @@ private final class PhotoViewerPageView: UIView {
     private var pagingViewport = CGRect.zero
     private var pagingParallaxEnabled = false
     private let spinner = UIActivityIndicatorView(style: .medium)
+    private let failureStack = UIStackView()
+    var onRetry: (() -> Void)?
+    var isLoadFailed = false
     private(set) var image: UIImage?
 
     override init(frame: CGRect) {
@@ -1921,6 +2247,25 @@ private final class PhotoViewerPageView: UIView {
         spinner.color = .white
         spinner.startAnimating()
         addSubview(spinner)
+        let message = UILabel()
+        message.text = "Couldn’t Load Photo"
+        message.textColor = .white
+        message.font = .preferredFont(forTextStyle: .body)
+        message.adjustsFontForContentSizeCategory = true
+        message.textAlignment = .center
+        message.numberOfLines = 0
+        let retry = UIButton(type: .system)
+        retry.setTitle("Retry", for: .normal)
+        retry.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        retry.titleLabel?.adjustsFontForContentSizeCategory = true
+        retry.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        retry.addAction(UIAction { [weak self] _ in self?.onRetry?() }, for: .touchUpInside)
+        failureStack.axis = .vertical
+        failureStack.spacing = 12
+        failureStack.addArrangedSubview(message)
+        failureStack.addArrangedSubview(retry)
+        failureStack.isHidden = true
+        addSubview(failureStack)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1929,6 +2274,12 @@ private final class PhotoViewerPageView: UIView {
         super.layoutSubviews()
         layoutPhotoContent()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let failureSize = failureStack.systemLayoutSizeFitting(
+            CGSize(width: max(1, bounds.width - 48), height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+        )
+        failureStack.frame = CGRect(x: 24, y: bounds.midY - failureSize.height / 2,
+                                    width: max(1, bounds.width - 48), height: failureSize.height)
     }
 
     func setPagingParallax(viewport: CGRect, enabled: Bool) {
@@ -1967,17 +2318,32 @@ private final class PhotoViewerPageView: UIView {
     }
 
     func setImage(_ image: UIImage) {
+        isLoadFailed = false
+        failureStack.isHidden = true
         self.image = image
         zoomView.setImage(image)
         layoutPhotoContent()
         spinner.stopAnimating()
-        spinner.removeFromSuperview()
+    }
+
+    func setLoading() {
+        isLoadFailed = false
+        failureStack.isHidden = true
+        spinner.startAnimating()
+    }
+
+    func setFailed() {
+        isLoadFailed = true
+        spinner.stopAnimating()
+        failureStack.isHidden = false
+        setNeedsLayout()
     }
 }
 
 @MainActor
 private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
     var onSelectionChanged: ((Int) -> Void)?
+    var imagePipeline = PhotoImagePipeline.shared
 
     private let scrollView = UIScrollView()
     private var buttons: [UIButton] = []
@@ -1992,7 +2358,7 @@ private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
     private var requestedAlpha: CGFloat?
     private var layoutAnimator: UIViewPropertyAnimator?
     private let feedback = UISelectionFeedbackGenerator()
-    private let itemHeight: CGFloat = 30
+    private let itemHeight: CGFloat = 32
     private let movingWidth: CGFloat = 20
     private let restingWidth: CGFloat = 30
     private let spacing: CGFloat = 5
@@ -2111,18 +2477,35 @@ private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
     }
 
     private func loadThumbnail(at index: Int, url: URL) {
+        let pipeline = imagePipeline
         let task = Task { [weak self] in
-            let photo = await PhotoCache.shared.cachedPhoto(for: url)
-            let image: CGImage?
-            if let photo {
-                image = photo.image
-            } else {
-                image = try? await ThumbnailCache.shared.thumbnail(for: url).image
+            do {
+                let image = try await pipeline.thumbnail(for: url)
+                guard !Task.isCancelled, let self, self.buttons.indices.contains(index) else { return }
+                self.buttons[index].setImage(image, for: .normal)
+            } catch {
+                guard !Task.isCancelled, let self, self.buttons.indices.contains(index) else { return }
+                self.buttons[index].setImage(UIImage(systemName: "exclamationmark.triangle"), for: .normal)
+                self.buttons[index].tintColor = .white
             }
-            guard !Task.isCancelled, let self, self.buttons.indices.contains(index), let image else { return }
-            self.buttons[index].setImage(UIImage(cgImage: image), for: .normal)
         }
         thumbnailTasks.append(task)
+    }
+
+    func retryThumbnail(at index: Int) {
+        guard images.indices.contains(index) else { return }
+        loadThumbnail(at: index, url: images[index])
+    }
+
+    func setAccessibilityLabels(_ labels: [String?]) {
+        for (index, button) in buttons.enumerated() {
+            let position = "Photo \(index + 1) of \(images.count)"
+            if labels.indices.contains(index), let label = labels[index], !label.isEmpty {
+                button.accessibilityLabel = "\(label), \(position)"
+            } else {
+                button.accessibilityLabel = position
+            }
+        }
     }
 
     private func frames(moving: Bool, selectedIndex: Int? = nil) -> [CGRect] {
@@ -2309,179 +2692,6 @@ private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
         }
     }
 }
-
-private struct DecodedPhoto: @unchecked Sendable {
-    let image: CGImage
-}
-
-private final class PhotoBox {
-    let photo: DecodedPhoto
-
-    init(_ photo: DecodedPhoto) {
-        self.photo = photo
-    }
-}
-
-/// A tiny thread-safe front cache used only to seed the transition's first
-/// rendered frame. The actor below remains the owner of loading and eviction.
-private final class PhotoImmediateCache: @unchecked Sendable {
-    static let shared = PhotoImmediateCache()
-    private let photos = NSCache<NSURL, PhotoBox>()
-
-    private init() {
-        photos.countLimit = 12
-    }
-
-    func photo(for url: URL) -> DecodedPhoto? {
-        photos.object(forKey: url as NSURL)?.photo
-    }
-
-    func insert(_ photo: DecodedPhoto, for url: URL) {
-        photos.setObject(PhotoBox(photo), forKey: url as NSURL)
-    }
-
-    func insertFallback(_ photo: DecodedPhoto, for url: URL) {
-        guard photos.object(forKey: url as NSURL) == nil else { return }
-        insert(photo, for: url)
-    }
-}
-
-private actor PhotoCache {
-    static let shared = PhotoCache()
-    private let capacity = 12
-    private var photos: [URL: DecodedPhoto] = [:]
-    private var order: [URL] = []
-    private var loads: [URL: Task<DecodedPhoto, Error>] = [:]
-
-    func cachedPhoto(for url: URL) -> DecodedPhoto? {
-        guard let photo = photos[url] else { return nil }
-        PhotoImmediateCache.shared.insert(photo, for: url)
-        touch(url)
-        return photo
-    }
-
-    func photo(for url: URL) async throws -> DecodedPhoto {
-        if let photo = photos[url] {
-            PhotoImmediateCache.shared.insert(photo, for: url)
-            touch(url)
-            return photo
-        }
-        if let load = loads[url] {
-            return try await load.value
-        }
-
-        let load = Task { try await PhotoNetwork.load(url) }
-        loads[url] = load
-        do {
-            let photo = try await load.value
-            loads[url] = nil
-            photos[url] = photo
-            PhotoImmediateCache.shared.insert(photo, for: url)
-            touch(url)
-            while order.count > capacity {
-                photos.removeValue(forKey: order.removeFirst())
-            }
-            return photo
-        } catch {
-            loads[url] = nil
-            throw error
-        }
-    }
-
-    private func touch(_ url: URL) {
-        order.removeAll { $0 == url }
-        order.append(url)
-    }
-}
-
-private enum PhotoLoader {
-    static func load(_ url: URL) async throws -> DecodedPhoto {
-        try await PhotoCache.shared.photo(for: url)
-    }
-}
-
-private enum PhotoNetwork {
-    static func load(_ url: URL) async throws -> DecodedPhoto {
-        let (download, response) = try await URLSession.shared.data(from: url)
-        try Task.checkCancellation()
-        guard let response = response as? HTTPURLResponse,
-              (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
-        let decode = Task.detached(priority: .userInitiated) {
-            try PhotoDecoder.decode(download)
-        }
-        defer { decode.cancel() }
-        return try await decode.value
-    }
-}
-
-private enum PhotoDecoder {
-    nonisolated static func decode(
-        _ data: Data,
-        maximumPixelSize: Int = 4_096
-    ) throws -> DecodedPhoto {
-        try Task.checkCancellation()
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0 else { throw URLError(.cannotDecodeContentData) }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            throw URLError(.cannotDecodeContentData)
-        }
-        try Task.checkCancellation()
-        return DecodedPhoto(image: image)
-    }
-}
-
-private actor ThumbnailCache {
-    static let shared = ThumbnailCache()
-    private let capacity = 48
-    private var thumbnails: [URL: DecodedPhoto] = [:]
-    private var order: [URL] = []
-    private var loads: [URL: Task<DecodedPhoto, Error>] = [:]
-
-    func thumbnail(for url: URL) async throws -> DecodedPhoto {
-        if let thumbnail = thumbnails[url] {
-            touch(url)
-            return thumbnail
-        }
-        if let load = loads[url] {
-            return try await load.value
-        }
-
-        let load = Task {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            try Task.checkCancellation()
-            guard let response = response as? HTTPURLResponse,
-                  (200..<300).contains(response.statusCode)
-            else { throw URLError(.badServerResponse) }
-            return try PhotoDecoder.decode(data, maximumPixelSize: 240)
-        }
-        loads[url] = load
-        do {
-            let thumbnail = try await load.value
-            loads[url] = nil
-            thumbnails[url] = thumbnail
-            touch(url)
-            while order.count > capacity {
-                thumbnails.removeValue(forKey: order.removeFirst())
-            }
-            return thumbnail
-        } catch {
-            loads[url] = nil
-            throw error
-        }
-    }
-
-    private func touch(_ url: URL) {
-        order.removeAll { $0 == url }
-        order.append(url)
-    }
-}
-
 
 private struct ZoomablePhoto: UIViewRepresentable {
     let image: CGImage

@@ -61,4 +61,14 @@ final class PhotoViewerKitTests: XCTestCase {
         XCTAssertNil(controls.moreSystemImage)
         XCTAssertFalse(controls.showsPositionLabel)
     }
+
+    @MainActor
+    func testExistingTrailingDismissClosureStillCompilesAndRuns() throws {
+        var dismissed = false
+        let viewer = PhotoViewer(images: [], selection: .constant(0)) {
+            dismissed = true
+        }
+        try XCTUnwrap(viewer.onDismiss)()
+        XCTAssertTrue(dismissed)
+    }
 }
