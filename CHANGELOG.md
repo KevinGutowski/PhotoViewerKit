@@ -1,14 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 — 2026-12-04
 
 - Fix a SwiftUI full-screen cover freeze caused by repeatedly replacing unchanged header and toolbar configuration.
-
 - Add editable Photos, navigation-bar, and minimal layout presets.
 - Allow built-in and custom actions in either navigation group or any bottom-toolbar position, without automatic Share insertion in explicit layouts.
 - Add title/subtitle font and color controls, with Dynamic Type scaling.
 - Add custom title views and full overlay controllers, with reusable viewer actions and accessory spacing.
 - Add demo examples for top-right Share, typography, custom bar order, and custom overlays.
+- Place Share at the top right in demos except the Photos-style toolbar examples.
 - Move the footer down when there are no bottom controls and update the Minimal controls screenshot.
 - Collapse missing footer accessories: omit the filmstrip and count for single images, and remove spacing for hidden or empty captions.
 
