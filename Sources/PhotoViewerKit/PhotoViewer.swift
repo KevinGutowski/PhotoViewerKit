@@ -1150,6 +1150,11 @@ private final class PhotoViewerOverlayContainer: UIView {
     }
 }
 
+private func accessoryDismissalAlpha(progress: CGFloat) -> CGFloat {
+    // Fade footer accessories out early, independently of the navigation controls.
+    1 - min(max(progress / 0.35, 0), 1)
+}
+
 @MainActor
 final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onSelectionChanged: ((Int) -> Void)?
@@ -1675,11 +1680,15 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
             && positionLabelEnabled && images.count > 1
             && !currentPageIsZoomed
         let progress = min(max(positionLabelDismissalProgress, 0), 1)
-        let targetAlpha: CGFloat = isVisible ? 1 - progress : 0
+        let footerAlpha = accessoryDismissalAlpha(progress: positionLabelDismissalProgress)
+        let targetAlpha: CGFloat = isVisible ? footerAlpha : 0
+        let captionAlpha: CGFloat = hasCaption && chromeVisible && entranceCompleted && !currentPageIsZoomed ? footerAlpha : 0
         positionLabel.accessibilityElementsHidden = targetAlpha <= 0.01
-        let changes = { self.positionLabel.alpha = targetAlpha }
-        captionLabel.alpha = hasCaption && chromeVisible && entranceCompleted && !currentPageIsZoomed ? 1 - progress : 0
-        captionLabel.accessibilityElementsHidden = captionLabel.alpha <= 0.01
+        captionLabel.accessibilityElementsHidden = captionAlpha <= 0.01
+        let changes = {
+            self.positionLabel.alpha = targetAlpha
+            self.captionLabel.alpha = captionAlpha
+        }
         customChromeContainer.alpha = chromeVisible && entranceCompleted ? 1 - progress : 0
         customChromeContainer.accessibilityElementsHidden = customChromeContainer.alpha <= 0.01
         if animated {
@@ -2644,8 +2653,7 @@ private final class PhotoViewerFilmstripView: UIView, UIScrollViewDelegate {
     }
 
     private var dismissalAlpha: CGFloat {
-        // Fade the filmstrip out early, independently of the navigation controls.
-        1 - min(max(dismissalProgress / 0.35, 0), 1)
+        accessoryDismissalAlpha(progress: dismissalProgress)
     }
 
     func setSelectedIndex(_ index: Int, animated: Bool) {

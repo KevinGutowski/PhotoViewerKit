@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix photo cropping when a paging swipe changes direction downward while fully zoomed out.
+- Fade the caption and photo count together with the filmstrip during interactive dismissal.
 
 ## 0.1.3 — 2026-12-04
 
