@@ -243,7 +243,7 @@ final class PhotoViewerPresentationTests: XCTestCase {
         let gallery = try XCTUnwrap(navigation(in: viewer)?.topViewController)
         XCTAssertNil(gallery.navigationItem.rightBarButtonItem)
         if #available(iOS 26.0, *) { XCTAssertNil(gallery.navigationItem.subtitle) }
-        XCTAssertTrue(allViews(viewer.view).contains { ($0 as? UILabel)?.text == "1 of 1" })
+        XCTAssertTrue(allViews(viewer.view).filter { ($0 as? UILabel)?.text == "1 of 1" }.allSatisfy(\.isHidden))
     }
 
     func testCustomToolbarAndMenuKeepCountClearOfControls() async throws {
@@ -252,7 +252,7 @@ final class PhotoViewerPresentationTests: XCTestCase {
             var controls = PhotoViewerControls.photos()
             controls.showsPositionLabel = showsCount
             let viewer = PhotoViewerController(
-                images: [URL(string: "https://example.com/controls.png")!], controls: controls,
+                images: [URL(string: "https://example.com/controls.png")!, URL(string: "https://example.com/controls-2.png")!], controls: controls,
                 imageLoader: { _ in UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in } },
                 sharesImage: true,
                 moreMenu: { _, _ in UIMenu(children: [UIAction(title: "Copy") { _ in }, UIAction(title: "Hide") { _ in }]) },
@@ -273,7 +273,7 @@ final class PhotoViewerPresentationTests: XCTestCase {
             XCTAssertEqual(strip.frame.minX, 4)
             XCTAssertEqual(gallery.navigationItem.rightBarButtonItem?.menu?.children.count, 2)
             XCTAssertEqual(gallery.toolbarItems?.first?.accessibilityLabel, "Share photo")
-            let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 1" })
+            let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 2" })
             if showsCount {
                 XCTAssertGreaterThanOrEqual(surface.bounds.height - count.frame.maxY, 64)
                 XCTAssertGreaterThanOrEqual(count.frame.minY - strip.frame.maxY, 10)
@@ -319,7 +319,8 @@ final class PhotoViewerPresentationTests: XCTestCase {
     }
 
     func testFooterUsesBottomSafeAreaWhenNoBottomControlsExist() async throws {
-        let items = [PhotoViewerItem(url: URL(string: "https://example.com/footer.png")!, caption: "Caption")]
+        let items = [PhotoViewerItem(url: URL(string: "https://example.com/footer.png")!, caption: "Caption"),
+                     PhotoViewerItem(url: URL(string: "https://example.com/footer-2.png")!)]
         let loader: PhotoViewerImageLoader = { _ in
             UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
         }
@@ -342,7 +343,7 @@ final class PhotoViewerPresentationTests: XCTestCase {
                 let surface = gallery.galleryView
                 surface.layoutIfNeeded()
                 let strip = try XCTUnwrap(surface.subviews.first { String(describing: type(of: $0)).contains("FilmstripView") })
-                let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 1" })
+                let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 2" })
                 let caption = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "Caption" })
                 positions.append((strip.frame, count.frame, caption.frame))
                 if index < 2 {
@@ -357,7 +358,7 @@ final class PhotoViewerPresentationTests: XCTestCase {
             XCTAssertEqual(positions[0].caption, positions[1].caption)
             let toolbarSpace: CGFloat = if #available(iOS 26.0, *) { 42 } else { 44 }
             XCTAssertEqual(positions[0].strip.minY - positions[2].strip.minY, toolbarSpace, accuracy: 0.5)
-            XCTAssertEqual(positions[0].count.minY - positions[2].count.minY, toolbarSpace, accuracy: 0.5)
+            if showsCount { XCTAssertEqual(positions[0].count.minY - positions[2].count.minY, toolbarSpace, accuracy: 0.5) }
             XCTAssertEqual(positions[0].caption.minY - positions[2].caption.minY, toolbarSpace, accuracy: 0.5)
         }
     }

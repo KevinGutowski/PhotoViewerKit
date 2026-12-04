@@ -8,6 +8,7 @@
 - Add custom title views and full overlay controllers, with reusable viewer actions and accessory spacing.
 - Add demo examples for top-right Share, typography, custom bar order, and custom overlays.
 - Move the footer down when there are no bottom controls and update the Minimal controls screenshot.
+- Collapse missing footer accessories: omit the filmstrip and count for single images, and remove spacing for hidden or empty captions.
 
 ## 0.1.2 — 2026-12-04
 
