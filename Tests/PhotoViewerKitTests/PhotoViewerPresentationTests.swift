@@ -42,6 +42,37 @@ final class PhotoViewerPresentationTests: XCTestCase {
         gallery.galleryView.onDismissed = { expectation.fulfill() }
     }
 
+    func testPagingDoesNotResizeTheZoomScrollView() throws {
+        let surface = PhotoViewerGalleryView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
+        surface.imagePipeline = PhotoImagePipeline(loader: { _ in image })
+        defer { surface.prepareForRemoval() }
+
+        let urls = [URL(fileURLWithPath: "/first.png"), URL(fileURLWithPath: "/second.png")]
+        let bridge = PhotoViewerChromeBridge()
+        surface.configure(images: urls, selection: 0, sourceFrame: nil, chromeVisible: true,
+                          dismissRequest: 0, reduceMotion: false, chromeBridge: bridge)
+
+        let pager = try XCTUnwrap(surface.subviews.compactMap { $0 as? UIScrollView }.first { $0.isPagingEnabled })
+        let page = try XCTUnwrap(pager.subviews.first { view in
+            allViews(view).contains { ($0 as? UIScrollView)?.maximumZoomScale ?? 1 > 1 }
+        })
+        let zoom = try XCTUnwrap(allViews(page).compactMap { $0 as? UIScrollView }.first)
+        page.setNeedsLayout()
+        page.layoutIfNeeded()
+        let originalFrame = zoom.frame
+        XCTAssertEqual(originalFrame.size, surface.bounds.size)
+
+        // Deliver a scroll callback while the page is waiting for its resize layout.
+        page.bounds.size.width += 40
+        surface.scrollViewDidScroll(pager)
+        XCTAssertEqual(zoom.frame, originalFrame)
+
+        page.setNeedsLayout()
+        page.layoutIfNeeded()
+        XCTAssertEqual(zoom.frame, CGRect(origin: .zero, size: page.bounds.size))
+    }
+
     func testFailedOpeningReportsFailureOffersRetryAndCloses() async throws {
         let url = URL(string: "https://example.com/failure.png")!
         let failure = expectation(description: "Failure reported")

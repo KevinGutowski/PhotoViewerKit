@@ -2273,6 +2273,11 @@ private final class PhotoViewerPageView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutPhotoContent()
+        let zoomFrame = parallaxContentView.bounds
+        if zoomView.frame != zoomFrame {
+            // Setting a nested scroll view's frame can synchronously notify the pager.
+            zoomView.frame = zoomFrame
+        }
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
         let failureSize = failureStack.systemLayoutSizeFitting(
             CGSize(width: max(1, bounds.width - 48), height: UIView.layoutFittingCompressedSize.height),
@@ -2314,7 +2319,6 @@ private final class PhotoViewerPageView: UIView {
             x: bounds.midX - clipRect.minX + offset,
             y: bounds.midY - clipRect.minY
         )
-        zoomView.frame = parallaxContentView.bounds
     }
 
     func setImage(_ image: UIImage) {

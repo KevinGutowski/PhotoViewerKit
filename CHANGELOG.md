@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 — 2026-12-04
+
+- Fixed a stack overflow caused by reentrant scroll callbacks during gallery paging.
+
 ## 0.1.1 — 2026-12-04
 
 - Added edge-swipe dismissal that works while loading and after failures.

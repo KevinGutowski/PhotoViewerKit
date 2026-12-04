@@ -65,9 +65,9 @@ Real captures from the [demo app](#demo-app). Select any image to open the full 
 
 ## Installation
 
-The current release is [0.1.1](https://github.com/KevinGutowski/PhotoViewerKit/releases/tag/v0.1.1).
+The current release is [0.1.2](https://github.com/KevinGutowski/PhotoViewerKit/releases/tag/v0.1.2).
 
-In Xcode, choose **File → Add Package Dependencies…**, select **Up to Next Minor Version** starting at **0.1.1**, and enter:
+In Xcode, choose **File → Add Package Dependencies…**, select **Up to Next Minor Version** starting at **0.1.2**, and enter:
 
 ```text
 https://github.com/KevinGutowski/PhotoViewerKit
@@ -80,7 +80,7 @@ For a Swift package dependency:
 ```swift
 .package(
     url: "https://github.com/KevinGutowski/PhotoViewerKit",
-    .upToNextMinor(from: "0.1.1")
+    .upToNextMinor(from: "0.1.2")
 )
 ```
 
@@ -402,7 +402,7 @@ Tagged patches within a 0.x minor line preserve source compatibility. A new mino
 ```swift
 .package(
     url: "https://github.com/KevinGutowski/PhotoViewerKit",
-    .upToNextMinor(from: "0.1.1")
+    .upToNextMinor(from: "0.1.2")
 )
 ```
 
