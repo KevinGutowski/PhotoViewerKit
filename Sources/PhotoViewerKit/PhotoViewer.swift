@@ -2994,7 +2994,9 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
             return false
         }
 
-        if gestureRecognizer === panGestureRecognizer, isUserZoomedIn {
+        if gestureRecognizer === panGestureRecognizer {
+            // Keep unzoomed drags with the gallery even if UIKit re-enables this recognizer.
+            guard interactionEnabled, isUserZoomedIn else { return false }
             let velocity = panGestureRecognizer.velocity(in: self)
             let translation = panGestureRecognizer.translation(in: self)
             let intent = hypot(velocity.x, velocity.y) > 1 ? velocity : translation

@@ -131,6 +131,41 @@ final class PhotoViewerPresentationTests: XCTestCase {
         XCTAssertFalse(count.accessibilityElementsHidden)
     }
 
+    func testUnzoomedImageRejectsPanEvenIfRecognizerIsReenabled() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 200)).image { _ in }
+        let viewer = PhotoViewerController(images: [URL(fileURLWithPath: "/pan-test.png")],
+                                          imageLoader: { _ in image })
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let zoom = try XCTUnwrap(allViews(viewer.view).compactMap { $0 as? UIScrollView }
+            .first { $0.maximumZoomScale > 1 })
+        XCTAssertEqual(zoom.zoomScale, zoom.minimumZoomScale)
+        XCTAssertGreaterThan(zoom.contentSize.width, 0)
+
+        // A recognizer's enabled flag can change during UIScrollView updates.
+        // Begin-time validation must still reserve unzoomed drags for the gallery.
+        zoom.panGestureRecognizer.isEnabled = true
+        XCTAssertFalse(zoom.gestureRecognizerShouldBegin(zoom.panGestureRecognizer))
+    }
+
+    func testImagePanWorksWhenZoomedAndStopsAfterReset() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 200)).image { _ in }
+        let viewer = PhotoViewerController(images: [URL(fileURLWithPath: "/zoom-reset-test.png")],
+                                          imageLoader: { _ in image })
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let zoom = try XCTUnwrap(allViews(viewer.view).compactMap { $0 as? UIScrollView }
+            .first { $0.maximumZoomScale > 1 })
+
+        zoom.setZoomScale(2.5, animated: false)
+        XCTAssertEqual(zoom.zoomScale, 2.5)
+        XCTAssertTrue(zoom.gestureRecognizerShouldBegin(zoom.panGestureRecognizer))
+
+        zoom.setZoomScale(zoom.minimumZoomScale, animated: false)
+        zoom.panGestureRecognizer.isEnabled = true
+        XCTAssertFalse(zoom.gestureRecognizerShouldBegin(zoom.panGestureRecognizer))
+    }
+
     func testFailedOpeningReportsFailureOffersRetryAndCloses() async throws {
         let url = URL(string: "https://example.com/failure.png")!
         let failure = expectation(description: "Failure reported")
