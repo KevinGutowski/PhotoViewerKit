@@ -1173,6 +1173,8 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
     }()
 
     let customChromeContainer: UIView = PhotoViewerOverlayContainer()
+    private var filmstripEnabled = true
+    private var captionEnabled = true
     private var reservesBottomToolbar = true
     private var accessoryBottomInset: CGFloat = 0
     private let backdropView = UIView()
@@ -1343,28 +1345,50 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         // inset so those bar updates cannot move the filmstrip or caption.
         let footerTop = bounds.height - deviceBottomInset
             - (reservesBottomToolbar ? footerControlHeight - footerSafeAreaOverlap : 0) - accessoryBottomInset
-        let countHeight = ceil(positionLabel.font.lineHeight)
-        let countSpace = positionLabelEnabled ? countHeight + 10 : 0
-        scrubber.frame = CGRect(x: 4, y: footerTop - filmstripGap - countSpace - 32,
-                                width: max(0, bounds.width - 8), height: 32)
-        positionLabel.frame = CGRect(x: 0, y: scrubber.frame.maxY + 10,
-                                     width: bounds.width, height: countHeight)
-        let captionSize = captionLabel.sizeThatFits(CGSize(width: bounds.width - 40, height: 120))
-        captionLabel.frame = CGRect(x: 20, y: scrubber.frame.minY - captionSize.height - 16,
-                                    width: bounds.width - 40, height: captionSize.height)
+        // Stack only the accessories that have content. Temporary chrome fades
+        // keep their geometry; missing or explicitly hidden elements do not.
+        let showStrip = filmstripEnabled && images.count > 1
+        let showCount = positionLabelEnabled && images.count > 1
+        let showCaption = hasCaption
+        if scrubber.isHidden == showStrip { scrubber.isHidden = !showStrip }
+        if positionLabel.isHidden == showCount { positionLabel.isHidden = !showCount }
+        if captionLabel.isHidden == showCaption { captionLabel.isHidden = !showCaption }
+        var bottom = footerTop - filmstripGap
+        if showCount {
+            let height = ceil(positionLabel.font.lineHeight)
+            positionLabel.frame = CGRect(x: 0, y: bottom - height, width: bounds.width, height: height)
+            bottom = positionLabel.frame.minY
+        } else { positionLabel.frame = .zero }
+        if showStrip {
+            if showCount { bottom -= 10 }
+            scrubber.frame = CGRect(x: 4, y: bottom - 32, width: max(0, bounds.width - 8), height: 32)
+            bottom = scrubber.frame.minY
+        } else { scrubber.frame = .zero }
+        if showCaption {
+            if showStrip || showCount { bottom -= 16 }
+            let width = max(0, bounds.width - 40)
+            let size = captionLabel.sizeThatFits(CGSize(width: width, height: 120))
+            captionLabel.frame = CGRect(x: 20, y: bottom - size.height, width: width, height: size.height)
+        } else { captionLabel.frame = .zero }
         isLayingOut = false
         updatePagingParallax()
         startEntranceIfPossible()
     }
 
+    private var hasCaption: Bool {
+        captionEnabled && !(captionLabel.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func configureAccessories(showsFilmstrip: Bool, showsCaption: Bool, reservesToolbar: Bool, bottomInset: CGFloat) {
-        scrubber.isHidden = !showsFilmstrip
-        captionLabel.isHidden = !showsCaption
-        if reservesBottomToolbar != reservesToolbar || accessoryBottomInset != bottomInset {
-            reservesBottomToolbar = reservesToolbar
-            accessoryBottomInset = max(0, bottomInset)
-            setNeedsLayout()
-        }
+        let inset = max(0, bottomInset)
+        guard filmstripEnabled != showsFilmstrip || captionEnabled != showsCaption
+            || reservesBottomToolbar != reservesToolbar || accessoryBottomInset != inset else { return }
+        filmstripEnabled = showsFilmstrip
+        captionEnabled = showsCaption
+        reservesBottomToolbar = reservesToolbar
+        accessoryBottomInset = inset
+        setNeedsLayout()
+        updatePositionLabelAlpha(animated: false)
     }
 
     func setPositionLabel(text: String, accessibilityLabel: String, visible: Bool) {
@@ -1648,13 +1672,13 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
     private func updatePositionLabelAlpha(animated: Bool) {
         let isVisible = entranceCompleted
             && chromeVisible
-            && positionLabelEnabled
+            && positionLabelEnabled && images.count > 1
             && !currentPageIsZoomed
         let progress = min(max(positionLabelDismissalProgress, 0), 1)
         let targetAlpha: CGFloat = isVisible ? 1 - progress : 0
         positionLabel.accessibilityElementsHidden = targetAlpha <= 0.01
         let changes = { self.positionLabel.alpha = targetAlpha }
-        captionLabel.alpha = chromeVisible && entranceCompleted && !currentPageIsZoomed ? 1 - progress : 0
+        captionLabel.alpha = hasCaption && chromeVisible && entranceCompleted && !currentPageIsZoomed ? 1 - progress : 0
         captionLabel.accessibilityElementsHidden = captionLabel.alpha <= 0.01
         customChromeContainer.alpha = chromeVisible && entranceCompleted ? 1 - progress : 0
         customChromeContainer.accessibilityElementsHidden = customChromeContainer.alpha <= 0.01
