@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add editable Photos, navigation-bar, and minimal layout presets.
+- Allow built-in and custom actions in either navigation group or any bottom-toolbar position, without automatic Share insertion in explicit layouts.
+- Add title/subtitle font and color controls, with Dynamic Type scaling.
+- Add custom title views and full overlay controllers, with reusable viewer actions and accessory spacing.
+- Add demo examples for top-right Share, typography, custom bar order, and custom overlays.
+- Move the footer down when there are no bottom controls and update the Minimal controls screenshot.
+
 ## 0.1.2 — 2026-12-04
 
 - Fixed a stack overflow caused by reentrant scroll callbacks during gallery paging.

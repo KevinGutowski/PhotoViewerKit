@@ -318,6 +318,50 @@ final class PhotoViewerPresentationTests: XCTestCase {
         }
     }
 
+    func testFooterUsesBottomSafeAreaWhenNoBottomControlsExist() async throws {
+        let items = [PhotoViewerItem(url: URL(string: "https://example.com/footer.png")!, caption: "Caption")]
+        let loader: PhotoViewerImageLoader = { _ in
+            UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
+        }
+        for showsCount in [false, true] {
+            var minimal = PhotoViewerControls.minimal
+            minimal.showsPositionLabel = showsCount
+            var standard = PhotoViewerControls.photos()
+            standard.showsPositionLabel = showsCount
+            let viewers = [
+                PhotoViewerController(items: items, controls: minimal, imageLoader: loader),
+                PhotoViewerController(items: items, controls: standard, imageLoader: loader, sharesImage: true, layout: .navigationBar),
+                PhotoViewerController(items: items, controls: standard, imageLoader: loader, sharesImage: true, layout: .photos)
+            ]
+            var positions: [(strip: CGRect, count: CGRect, caption: CGRect)] = []
+            for (index, viewer) in viewers.enumerated() {
+                let window = await mount(viewer)
+                defer { viewer.dismiss(animated: false); window.isHidden = true }
+                let nav = try XCTUnwrap(navigation(in: viewer))
+                let gallery = try XCTUnwrap(nav.topViewController as? PhotoViewerGalleryController)
+                let surface = gallery.galleryView
+                surface.layoutIfNeeded()
+                let strip = try XCTUnwrap(surface.subviews.first { String(describing: type(of: $0)).contains("FilmstripView") })
+                let count = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "1 of 1" })
+                let caption = try XCTUnwrap(surface.subviews.compactMap { $0 as? UILabel }.first { $0.text == "Caption" })
+                positions.append((strip.frame, count.frame, caption.frame))
+                if index < 2 {
+                    XCTAssertTrue(gallery.toolbarItems?.isEmpty ?? true)
+                    let bottom = showsCount ? count.frame.maxY : strip.frame.maxY
+                    let gap: CGFloat = if #available(iOS 26.0, *) { 18 } else { 8 }
+                    XCTAssertEqual(bottom, surface.bounds.height - max(window.safeAreaInsets.bottom, 12) - gap, accuracy: 0.5)
+                }
+            }
+            XCTAssertEqual(positions[0].strip, positions[1].strip)
+            XCTAssertEqual(positions[0].count, positions[1].count)
+            XCTAssertEqual(positions[0].caption, positions[1].caption)
+            let toolbarSpace: CGFloat = if #available(iOS 26.0, *) { 42 } else { 44 }
+            XCTAssertEqual(positions[0].strip.minY - positions[2].strip.minY, toolbarSpace, accuracy: 0.5)
+            XCTAssertEqual(positions[0].count.minY - positions[2].count.minY, toolbarSpace, accuracy: 0.5)
+            XCTAssertEqual(positions[0].caption.minY - positions[2].caption.minY, toolbarSpace, accuracy: 0.5)
+        }
+    }
+
     func testImageSharingDoesNotRequireAShareURL() async throws {
         let url = URL(string: "data:image/png;base64,unused")!
         let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { _ in }
@@ -361,4 +405,129 @@ final class PhotoViewerPresentationTests: XCTestCase {
         XCTAssertTrue(allViews(viewer.view).contains { ($0 as? UILabel)?.text == "Sunset over the ridge" })
         XCTAssertTrue(allViews(viewer.view).contains { $0.accessibilityLabel == "Snow-covered mountain at sunset" })
     }
+    func testNavigationPresetPlacesShareOnlyAtTopRight() async throws {
+        let viewer = PhotoViewerController(images: [], shareURL: URL(string: "https://example.com/photo")!, layout: .navigationBar)
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let nav = try XCTUnwrap(navigation(in: viewer))
+        let gallery = try XCTUnwrap(nav.topViewController)
+        XCTAssertEqual(gallery.navigationItem.rightBarButtonItems?.map(\.accessibilityLabel), ["Share photo"])
+        XCTAssertTrue(gallery.toolbarItems?.isEmpty ?? true)
+        XCTAssertTrue(nav.isToolbarHidden)
+        XCTAssertTrue(gallery.navigationItem.rightBarButtonItem?.isEnabled == true)
+    }
+
+    func testExplicitLayoutDoesNotInjectActionsAndPreservesCustomItems() async throws {
+        let favorite = UIBarButtonItem(title: "Favorite", primaryAction: UIAction { _ in })
+        favorite.tintColor = .systemPink
+        let viewer = PhotoViewerController(images: [], sharesImage: true,
+            layout: .init(leadingNavigationItems: [.close], trailingNavigationItems: [.custom(favorite)],
+                          toolbarItems: [.fixedSpace(14), .custom(UIBarButtonItem(title: "Info", primaryAction: UIAction { _ in }))]))
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let gallery = try XCTUnwrap(navigation(in: viewer)?.topViewController)
+        XCTAssertTrue(gallery.navigationItem.rightBarButtonItem === favorite)
+        XCTAssertEqual(favorite.tintColor, .systemPink)
+        XCTAssertEqual(gallery.toolbarItems?.count, 2)
+        XCTAssertEqual(gallery.toolbarItems?.first?.width, 14)
+        XCTAssertFalse((gallery.toolbarItems ?? []).contains { $0.accessibilityLabel == "Share photo" })
+    }
+
+    func testShareCanAppearInBothBarsWithoutReusingAnItem() async throws {
+        let viewer = PhotoViewerController(images: [], sharesImage: true,
+            layout: .init(leadingNavigationItems: [.close], trailingNavigationItems: [.share], toolbarItems: [.share]))
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let gallery = try XCTUnwrap(navigation(in: viewer)?.topViewController)
+        let top = try XCTUnwrap(gallery.navigationItem.rightBarButtonItem)
+        let bottom = try XCTUnwrap(gallery.toolbarItems?.first)
+        XCTAssertFalse(top === bottom)
+        XCTAssertEqual(top.accessibilityLabel, bottom.accessibilityLabel)
+        XCTAssertFalse(top.isEnabled) // No image loaded, but Close remains available.
+        XCTAssertFalse(bottom.isEnabled)
+        XCTAssertEqual(gallery.navigationItem.leftBarButtonItem?.accessibilityLabel, "Close photos")
+    }
+
+    func testProviderReceivesSelectionAndEmbedsCustomTitleAndOverlay() async throws {
+        let label = UILabel()
+        label.text = "Custom header"
+        let overlay = UIViewController()
+        var context: PhotoViewerContext?
+        let viewer = PhotoViewerController(items: [.init(url: URL(string: "https://example.com/custom.png")!, title: "Metadata")],
+            imageLoader: { _ in throw URLError(.fileDoesNotExist) },
+            layoutProvider: { current in
+                context = current
+                return .init(leadingNavigationItems: [.close], titleView: label, overlayController: overlay,
+                             showsFilmstrip: false, showsCaption: false, accessoryBottomInset: 80)
+            })
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let gallery = try XCTUnwrap(navigation(in: viewer)?.topViewController as? PhotoViewerGalleryController)
+        XCTAssertEqual(context?.item?.title, "Metadata")
+        XCTAssertEqual(context?.selection, 0)
+        XCTAssertEqual(context?.imageCount, 1)
+        XCTAssertFalse(context?.canShare ?? true)
+        XCTAssertTrue(gallery.navigationItem.titleView === label)
+        XCTAssertTrue(overlay.parent === gallery)
+        XCTAssertTrue(overlay.view.superview === gallery.galleryView.customChromeContainer)
+        gallery.refreshSharing()
+        XCTAssertEqual(gallery.children.filter { $0 === overlay }.count, 1)
+        var didDismiss = false
+        gallery.onDismissRequested = { didDismiss = true }
+        context?.dismiss()
+        XCTAssertTrue(didDismiss)
+        gallery.updateBars(title: "Reset", headerStyle: .photos, controls: .photos(), selection: 0, imageCount: 0,
+                           shareURL: nil, sharesImage: false, shareItems: nil,
+                           externalURL: nil, externalActionTitle: "Open Original", externalActionSystemImage: "safari")
+        XCTAssertNil(overlay.parent)
+        XCTAssertNil(overlay.view.superview)
+    }
+
+    func testSystemHeaderFontOverridesAndResetsToDefaults() async throws {
+        guard #available(iOS 26.0, *) else { return }
+        let viewer = PhotoViewerController(images: [], title: "Title", headerStyle: .system,
+            headerAppearance: .init(titleFont: .systemFont(ofSize: 24, weight: .bold),
+                                    subtitleFont: .systemFont(ofSize: 12), titleColor: .systemYellow,
+                                    scalesFontsForContentSizeCategory: false))
+        let window = await mount(viewer)
+        defer { viewer.dismiss(animated: false); window.isHidden = true }
+        let nav = try XCTUnwrap(navigation(in: viewer))
+        let gallery = try XCTUnwrap(nav.topViewController as? PhotoViewerGalleryController)
+        XCTAssertEqual((nav.navigationBar.standardAppearance.titleTextAttributes[.font] as? UIFont)?.pointSize, 24)
+        XCTAssertEqual(nav.navigationBar.standardAppearance.titleTextAttributes[.foregroundColor] as? UIColor, .systemYellow)
+        gallery.updateBars(title: "Default", headerStyle: .system, controls: .photos(), selection: 0, imageCount: 0,
+                           shareURL: nil, sharesImage: false, shareItems: nil,
+                           externalURL: nil, externalActionTitle: "Open Original", externalActionSystemImage: "safari")
+        XCTAssertEqual((nav.navigationBar.standardAppearance.titleTextAttributes[.font] as? UIFont)?.pointSize, UIFont.preferredFont(forTextStyle: .headline).pointSize)
+        XCTAssertEqual(nav.navigationBar.standardAppearance.titleTextAttributes[.foregroundColor] as? UIColor, .white)
+    }
+
+    func testPhotosHeaderCustomFontsAndControllerAreReleased() async throws {
+        guard #available(iOS 26.0, *) else { return }
+        weak var releasedGallery: PhotoViewerGalleryController?
+        do {
+            let gallery = PhotoViewerGalleryController()
+            releasedGallery = gallery
+            gallery.loadViewIfNeeded()
+            gallery.updateBars(title: "Title", subtitle: "Subtitle", headerStyle: .photos, controls: .photos(), selection: 0, imageCount: 0,
+                shareURL: nil, sharesImage: false, shareItems: nil,
+                externalURL: nil, externalActionTitle: "Open Original", externalActionSystemImage: "safari",
+                headerAppearance: .init(titleFont: .systemFont(ofSize: 22), subtitleFont: .systemFont(ofSize: 12),
+                                        scalesFontsForContentSizeCategory: false))
+            let button = try XCTUnwrap(gallery.navigationItem.titleView as? UIButton)
+            let transform = try XCTUnwrap(button.configuration?.titleTextAttributesTransformer)
+            XCTAssertEqual(transform(AttributeContainer()).font?.pointSize, 22)
+        }
+        XCTAssertNil(releasedGallery)
+    }
+
+    func testHeaderFontsScaleWithDynamicTypeUnlessOptedOut() {
+        let traits = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
+        let font = UIFont.systemFont(ofSize: 18)
+        let appearance = PhotoViewerHeaderAppearance(titleFont: font)
+        XCTAssertGreaterThan(appearance.font(font, style: .headline, traits: traits)!.pointSize, 18)
+        let fixed = PhotoViewerHeaderAppearance(titleFont: font, scalesFontsForContentSizeCategory: false)
+        XCTAssertEqual(fixed.font(font, style: .headline, traits: traits)?.pointSize, 18)
+    }
+
 }

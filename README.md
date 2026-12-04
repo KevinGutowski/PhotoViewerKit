@@ -28,7 +28,20 @@ Real captures from the [demo app](#demo-app). Select any image to open the full 
 </table>
 
 <details>
-<summary>Loading, recovery, and integration examples</summary>
+<summary>Layouts, loading, and integration examples</summary>
+
+### Layouts and typography
+
+<table>
+  <tr>
+    <td align="center"><a href="Docs/Screenshots/top-share.png"><img src="Docs/Screenshots/top-share.png" width="220" alt="Share in the top-right navigation bar with no bottom toolbar"></a><br><strong>Top-right Share</strong></td>
+    <td align="center"><a href="Docs/Screenshots/custom-fonts.png"><img src="Docs/Screenshots/custom-fonts.png" width="220" alt="A larger bold title with a small yellow subtitle"></a><br><strong>Custom header fonts</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="Docs/Screenshots/custom-order.png"><img src="Docs/Screenshots/custom-order.png" width="220" alt="A custom title view and independently arranged native toolbar actions"></a><br><strong>Custom title and bar order</strong></td>
+    <td align="center"><a href="Docs/Screenshots/custom-overlay.png"><img src="Docs/Screenshots/custom-overlay.png" width="220" alt="App-owned overlay controls with paging, captions, and the filmstrip"></a><br><strong>Custom overlay controls</strong></td>
+  </tr>
+</table>
 
 ### Loading and recovery
 
@@ -175,7 +188,9 @@ PhotoViewer(
     images: photos,
     selection: $selection,
     title: "Weekend",
-    headerStyle: .system
+    headerStyle: .system,
+    sharesImage: true,
+    layout: .navigationBar
 )
 ```
 
@@ -422,9 +437,25 @@ Sample photographs are from [Lorem Picsum](https://picsum.photos/), photo IDs 10
 
 The header shows an item’s optional `title` and `subtitle`. The photo count appears only beneath the filmstrip. Swipe inward from the leading screen edge to close, including while an image is loading or has failed.
 
-## Custom controls
+## Layouts and custom controls
 
-The overflow button is hidden unless you provide a nonempty `moreMenu`. Sharing is not duplicated there. Both SwiftUI and UIKit entry points accept `moreMenu` and `toolbar` providers, which receive the selected item and its currently loaded image.
+The layout and header-appearance APIs below are available in the working source; they are not part of the 0.1.2 release.
+
+Share is a regular action: place it in either navigation bar group or anywhere in the bottom toolbar. Explicit layouts never append extra actions.
+
+For Share at the top right and no bottom toolbar:
+
+```swift
+PhotoViewerController(
+    items: photos,
+    sharesImage: true,
+    layout: .navigationBar
+)
+```
+
+Presets are editable values: `.photos` places Close and More above, with Share and optional Open Original below; `.navigationBar` puts the actions above; `.minimal` keeps only Close and hides the header. Unsupported actions disappear (for example, More without a menu). Configure sharing with `sharesImage`, `shareURL`, or `shareItems` independently of placement.
+
+Supply your own order, spacing, and native items:
 
 ```swift
 PhotoViewerController(
@@ -432,18 +463,66 @@ PhotoViewerController(
     sharesImage: true,
     moreMenu: { item, image in
         UIMenu(children: [
-            UIAction(title: "Copy Caption", image: UIImage(systemName: "text.bubble")) { _ in
+            UIAction(title: "Copy Caption") { _ in
                 UIPasteboard.general.string = item.caption
             }
         ])
     },
-    toolbar: { item, image in
-        PhotoViewerToolbar(centerItems: [favoriteButton, infoButton, editButton],
-                           trailingItems: [deleteButton])
-    }
+    layout: PhotoViewerLayout(
+        leadingNavigationItems: [.close],
+        trailingNavigationItems: [.share, .more],
+        toolbarItems: [
+            .custom(favoriteButton), .fixedSpace(12), .custom(infoButton),
+            .flexibleSpace, .custom(deleteButton)
+        ]
+    )
 )
 ```
 
-Sharing occupies the leading position when custom toolbar actions are supplied. Center actions share a native toolbar background; trailing actions sit separately. The app owns their behavior and state. The bundled demo includes Photos-style menu and toolbar examples; its editing and library actions demonstrate callbacks only.
+Navigation arrays follow UIKit ordering: the first trailing item is nearest the trailing edge. Bottom toolbar arrays run from leading to trailing; flexible spaces separate native groups. Custom items retain their tint, action, menu, and enabled state. UIKit determines available space and may omit navigation items that do not fit.
 
-`controls.showsPositionLabel = false` uses the filmstrip layout without a count. Enabling it reserves a separate, Dynamic Type-sized line above the toolbar and moves the filmstrip upward by that line’s height and spacing.
+Both SwiftUI `PhotoViewer` and UIKit `PhotoViewerController` accept these options. Use `layoutProvider` instead of `layout` when controls depend on the selected photo. Its `PhotoViewerContext` contains the item, loaded image, index, count, capability flags, and reusable `share()`, `dismiss()`, and `openOriginal()` actions. It runs again when selection or image availability changes. Reuse app-owned views/controllers when their state must persist; avoid side effects inside the provider.
+
+The earlier `toolbar` provider remains supported with its original center/trailing grouping. An explicit `layoutProvider` takes precedence over `layout`, which takes precedence over `toolbar`.
+
+### Header typography
+
+Override either built-in header’s title/subtitle fonts and colors independently of the toolbar layout:
+
+```swift
+PhotoViewerController(
+    items: photos,
+    sharesImage: true,
+    layout: .navigationBar,
+    headerAppearance: PhotoViewerHeaderAppearance(
+        titleFont: .systemFont(ofSize: 22, weight: .bold),
+        subtitleFont: .systemFont(ofSize: 12),
+        titleColor: .white,
+        subtitleColor: .systemYellow
+    )
+)
+```
+
+Custom fonts scale with Dynamic Type by default. Set `scalesFontsForContentSizeCategory: false` for fixed point sizes. `maximumWidth` limits the Photos-style header; UIKit manages the system header’s width. Navigation-bar sizing still applies. For a different header composition, pass a `UIView` as `PhotoViewerLayout.titleView` (including a SwiftUI view hosted in `UIHostingController`, retained by your app).
+
+### Full chrome override
+
+For controls outside native bars, supply `PhotoViewerLayout.overlayController`. The viewer embeds that controller above the photo and coordinates its visibility with tap-to-hide and interactive dismissal. You own its view hierarchy, layout, styling, and actions. This can be a UIKit controller or `UIHostingController`.
+
+```swift
+layoutProvider: { context in
+    // An app-defined controller using context.share(), context.dismiss(), etc.
+    PhotoViewerLayout(
+        overlayController: MyPhotoControls(context: context),
+        showsHeader: false,
+        showsFilmstrip: true,
+        showsCaption: true,
+        showsPositionLabel: false,
+        accessoryBottomInset: 64
+    )
+}
+```
+
+An empty bar array hides that bar. Use the overlay view’s safe-area guides for controls and `accessoryBottomInset` to reserve extra space beneath the filmstrip/count. Make empty overlay space pass touches through so paging and zoom still work; the demo’s `DemoOverlayCanvas` shows a UIKit `hitTest` implementation. A full-size opaque or touch-intercepting hosting view is intentionally under the app’s control.
+
+`controls.showsPositionLabel = false` uses the filmstrip layout without a count. Enabling it reserves a separate, Dynamic Type-sized line above the toolbar and moves the filmstrip upward by that line’s height and spacing. Layout-level `showsPositionLabel` can override it. Captions and the filmstrip can also be hidden separately.

@@ -34,6 +34,9 @@ public final class PhotoViewerController: UIViewController {
         shareItems: ((PhotoViewerItem) -> [Any])? = nil,
         moreMenu: PhotoViewerMenuProvider? = nil,
         toolbar: PhotoViewerToolbarProvider? = nil,
+        layout: PhotoViewerLayout? = nil,
+        layoutProvider: PhotoViewerLayoutProvider? = nil,
+        headerAppearance: PhotoViewerHeaderAppearance = .init(),
         onDismiss: (() -> Void)? = nil
     ) {
         self.init(
@@ -42,7 +45,8 @@ public final class PhotoViewerController: UIViewController {
             sourceFrame: sourceFrame, shareURL: shareURL, externalURL: externalURL,
             externalActionTitle: externalActionTitle, externalActionSystemImage: externalActionSystemImage,
             imageLoader: imageLoader, onLoadFailure: onLoadFailure,
-            sharesImage: sharesImage, shareItems: shareItems, moreMenu: moreMenu, toolbar: toolbar, onDismiss: onDismiss
+            sharesImage: sharesImage, shareItems: shareItems, moreMenu: moreMenu, toolbar: toolbar, layout: layout, layoutProvider: layoutProvider,
+            headerAppearance: headerAppearance, onDismiss: onDismiss
         )
     }
 
@@ -63,6 +67,9 @@ public final class PhotoViewerController: UIViewController {
         shareItems: ((PhotoViewerItem) -> [Any])? = nil,
         moreMenu: PhotoViewerMenuProvider? = nil,
         toolbar: PhotoViewerToolbarProvider? = nil,
+        layout: PhotoViewerLayout? = nil,
+        layoutProvider: PhotoViewerLayoutProvider? = nil,
+        headerAppearance: PhotoViewerHeaderAppearance = .init(),
         onDismiss: (() -> Void)? = nil
     ) {
         self.items = items
@@ -83,7 +90,8 @@ public final class PhotoViewerController: UIViewController {
                 moreMenu: moreMenu.flatMap { provider in item.map { item in { [weak gallery] in provider(item, gallery?.galleryView.selectedImage) } } },
                 toolbar: toolbar.flatMap { provider in item.map { item in { [weak gallery] in provider(item, gallery?.galleryView.selectedImage) } } },
                 externalURL: externalURL, externalActionTitle: externalActionTitle,
-                externalActionSystemImage: externalActionSystemImage
+                externalActionSystemImage: externalActionSystemImage,
+                layout: layout, layoutProvider: layoutProvider, headerAppearance: headerAppearance, item: item
             )
         }
         super.init(nibName: nil, bundle: nil)

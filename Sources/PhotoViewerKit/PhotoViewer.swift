@@ -76,6 +76,9 @@ public struct PhotoViewer: View {
     public let shareItems: ((PhotoViewerItem) -> [Any])?
     public let moreMenu: PhotoViewerMenuProvider?
     public let toolbar: PhotoViewerToolbarProvider?
+    public let layout: PhotoViewerLayout?
+    public let layoutProvider: PhotoViewerLayoutProvider?
+    public let headerAppearance: PhotoViewerHeaderAppearance
     @State private var imagePipeline: PhotoImagePipeline
 
     @Environment(\.dismiss) private var environmentDismiss
@@ -102,7 +105,10 @@ public struct PhotoViewer: View {
         sharesImage: Bool = false,
         shareItems: ((PhotoViewerItem) -> [Any])? = nil,
         moreMenu: PhotoViewerMenuProvider? = nil,
-        toolbar: PhotoViewerToolbarProvider? = nil
+        toolbar: PhotoViewerToolbarProvider? = nil,
+        layout: PhotoViewerLayout? = nil,
+        layoutProvider: PhotoViewerLayoutProvider? = nil,
+        headerAppearance: PhotoViewerHeaderAppearance = .init()
     ) {
         self.init(
             items: images.map { PhotoViewerItem(url: $0) }, selection: selection,
@@ -110,7 +116,8 @@ public struct PhotoViewer: View {
             sourceFrame: sourceFrame, shareURL: shareURL, externalURL: externalURL,
             externalActionTitle: externalActionTitle, externalActionSystemImage: externalActionSystemImage,
             onDismiss: onDismiss, imageLoader: imageLoader, onLoadFailure: onLoadFailure,
-            sharesImage: sharesImage, shareItems: shareItems, moreMenu: moreMenu, toolbar: toolbar
+            sharesImage: sharesImage, shareItems: shareItems, moreMenu: moreMenu, toolbar: toolbar,
+            layout: layout, layoutProvider: layoutProvider, headerAppearance: headerAppearance
         )
     }
 
@@ -131,7 +138,10 @@ public struct PhotoViewer: View {
         sharesImage: Bool = false,
         shareItems: ((PhotoViewerItem) -> [Any])? = nil,
         moreMenu: PhotoViewerMenuProvider? = nil,
-        toolbar: PhotoViewerToolbarProvider? = nil
+        toolbar: PhotoViewerToolbarProvider? = nil,
+        layout: PhotoViewerLayout? = nil,
+        layoutProvider: PhotoViewerLayoutProvider? = nil,
+        headerAppearance: PhotoViewerHeaderAppearance = .init()
     ) {
         self.items = items
         self._selection = selection
@@ -141,6 +151,9 @@ public struct PhotoViewer: View {
         self.shareItems = shareItems
         self.moreMenu = moreMenu
         self.toolbar = toolbar
+        self.layout = layout
+        self.layoutProvider = layoutProvider
+        self.headerAppearance = headerAppearance
         self._imagePipeline = State(initialValue: imageLoader.map { PhotoImagePipeline(loader: $0) } ?? .shared)
         self.title = title
         self.headerStyle = headerStyle
@@ -163,6 +176,9 @@ public struct PhotoViewer: View {
             shareItems: shareItems,
             moreMenu: moreMenu,
             toolbar: toolbar,
+            layout: layout,
+            layoutProvider: layoutProvider,
+            headerAppearance: headerAppearance,
             selection: $selection,
             title: title,
             headerStyle: headerStyle,
@@ -234,6 +250,9 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
     let shareItems: ((PhotoViewerItem) -> [Any])?
     let moreMenu: PhotoViewerMenuProvider?
     let toolbar: PhotoViewerToolbarProvider?
+    let layout: PhotoViewerLayout?
+    let layoutProvider: PhotoViewerLayoutProvider?
+    let headerAppearance: PhotoViewerHeaderAppearance
     @Binding var selection: Int
     let title: String
     let headerStyle: PhotoViewerHeaderStyle
@@ -289,7 +308,9 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
             },
             externalURL: externalURL,
             externalActionTitle: externalActionTitle,
-            externalActionSystemImage: externalActionSystemImage
+            externalActionSystemImage: externalActionSystemImage,
+            layout: layout, layoutProvider: layoutProvider, headerAppearance: headerAppearance,
+            item: items.indices.contains(selection) ? items[selection] : nil
         )
         galleryController.galleryView.configure(
             images: images,
@@ -337,7 +358,9 @@ private struct PhotoViewerHost: UIViewControllerRepresentable {
             },
             externalURL: externalURL,
             externalActionTitle: externalActionTitle,
-            externalActionSystemImage: externalActionSystemImage
+            externalActionSystemImage: externalActionSystemImage,
+            layout: layout, layoutProvider: layoutProvider, headerAppearance: headerAppearance,
+            item: items.indices.contains(selection) ? items[selection] : nil
         )
         galleryController.galleryView.configure(
             images: images,
@@ -534,20 +557,15 @@ final class PhotoViewerNavigationController: UINavigationController {
         toolbarAppearance.configureWithTransparentBackground()
         toolbar.standardAppearance = toolbarAppearance
         toolbar.compactAppearance = toolbarAppearance
-        for item in galleryController.navigationItem.leftBarButtonItems ?? [] {
-            item.tintColor = .white
-        }
-        for item in galleryController.navigationItem.rightBarButtonItems ?? [] {
-            item.tintColor = .white
-        }
-        for item in galleryController.toolbarItems ?? [] {
-            item.tintColor = .white
-        }
         setNavigationBarHidden(true, animated: false)
         setToolbarHidden(true, animated: false)
     }
 
     func prepareNavigationBarForReveal() {
+        guard galleryController.hasNavigationContents else {
+            setNavigationBarHidden(true, animated: false)
+            return
+        }
         guard isNavigationBarHidden else { return }
         navigationBar.alpha = 0
         setNavigationBarHidden(false, animated: false)
@@ -655,34 +673,27 @@ final class PhotoViewerGalleryController: UIViewController {
         button.isUserInteractionEnabled = false
         button.isAccessibilityElement = true
         button.accessibilityTraits = .header
-        button.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 44).isActive = true
         return button
     }()
-    private lazy var closeItem = UIBarButtonItem(
-        image: UIImage(systemName: "chevron.backward"),
-        style: .plain,
-        target: self,
-        action: #selector(closeViewer)
-    )
-    private lazy var moreItem = UIBarButtonItem(
-        image: UIImage(systemName: "ellipsis"),
-        style: .plain,
-        target: nil,
-        action: nil
-    )
-    private lazy var shareItem = UIBarButtonItem(
-        image: UIImage(systemName: "square.and.arrow.up"),
-        style: .plain,
-        target: self,
-        action: #selector(sharePhoto)
-    )
-    private lazy var openItem = UIBarButtonItem(
-        image: UIImage(systemName: "safari"),
-        style: .plain,
-        target: self,
-        action: #selector(openExternalURL)
-    )
+    private var configuredLayout: PhotoViewerLayout?
+    private var layoutProvider: PhotoViewerLayoutProvider?
+    private var headerAppearance = PhotoViewerHeaderAppearance()
+    private var selectedItem: PhotoViewerItem?
+    private var selection = 0
+    private var imageCount = 0
+    private var activeTitle = ""
+    private var activeSubtitle = ""
+    private var activeHeaderStyle = PhotoViewerHeaderStyle.photos
+    private var overlayController: UIViewController?
+    private lazy var titleHeightConstraint = glassTitleButton.heightAnchor.constraint(equalToConstant: 44)
+    private lazy var titleWidthConstraint = glassTitleButton.widthAnchor.constraint(lessThanOrEqualToConstant: 250)
+
+    var hasNavigationContents: Bool {
+        !(navigationItem.leftBarButtonItems?.isEmpty ?? true)
+            || !(navigationItem.rightBarButtonItems?.isEmpty ?? true)
+            || navigationItem.titleView != nil || !(navigationItem.title?.isEmpty ?? true)
+    }
+
     private var shareURL: URL?
     private var sharesImage = false
     private var shareItems: (() -> [Any])?
@@ -701,13 +712,10 @@ final class PhotoViewerGalleryController: UIViewController {
         super.viewDidLoad()
         edgesForExtendedLayout = .all
         extendedLayoutIncludesOpaqueBars = true
-        [closeItem, moreItem, shareItem, openItem].forEach {
-            $0.tintColor = .white
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
+            (controller: PhotoViewerGalleryController, _: UITraitCollection) in
+            controller.applyLayout()
         }
-        closeItem.accessibilityLabel = "Close photos"
-        moreItem.accessibilityLabel = "More photo actions"
-        shareItem.accessibilityLabel = "Share photo"
-        openItem.accessibilityLabel = "Open original"
     }
 
     func updateBars(
@@ -724,8 +732,21 @@ final class PhotoViewerGalleryController: UIViewController {
         toolbar: (() -> PhotoViewerToolbar)? = nil,
         externalURL: URL?,
         externalActionTitle: String,
-        externalActionSystemImage: String
+        externalActionSystemImage: String,
+        layout: PhotoViewerLayout? = nil,
+        layoutProvider: PhotoViewerLayoutProvider? = nil,
+        headerAppearance: PhotoViewerHeaderAppearance = .init(),
+        item: PhotoViewerItem? = nil
     ) {
+        self.configuredLayout = layout
+        self.layoutProvider = layoutProvider
+        self.headerAppearance = headerAppearance
+        self.selectedItem = item
+        self.selection = selection
+        self.imageCount = imageCount
+        self.activeTitle = title
+        self.activeSubtitle = subtitle ?? ""
+        self.activeHeaderStyle = headerStyle
         self.shareURL = shareURL
         self.sharesImage = sharesImage
         self.shareItems = shareItems
@@ -735,40 +756,114 @@ final class PhotoViewerGalleryController: UIViewController {
         self.externalURL = externalURL
         self.externalActionTitle = externalActionTitle
         self.externalActionSystemImage = externalActionSystemImage
-        let currentPosition = imageCount == 0 ? 0 : selection + 1
-        let position = "Photo \(currentPosition) of \(imageCount)"
-        updateNavigationItems(controls: controls)
-        if controls.showsHeader && (!title.isEmpty || !(subtitle?.isEmpty ?? true)) {
-            updateHeader(title: title, subtitle: subtitle ?? "", style: headerStyle)
-        } else {
-            navigationItem.title = nil
-            if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
-            navigationItem.titleView = nil
-        }
-        galleryView.setPositionLabel(
-            text: "\(currentPosition) of \(imageCount)",
-            accessibilityLabel: position,
-            visible: controls.showsPositionLabel
-        )
-        openItem.accessibilityLabel = externalActionTitle
-        updateToolbarItems(controls: controls)
-        updateMoreMenu(controls: controls)
+        applyLayout()
     }
 
-    private func updateNavigationItems(controls: PhotoViewerControls) {
-        if let name = controls.closeSystemImage, let image = UIImage(systemName: name) {
-            closeItem.image = image
-            navigationItem.leftBarButtonItem = closeItem
-        } else {
-            navigationItem.leftBarButtonItem = nil
-        }
+    private var sharingConfigured: Bool { shareURL != nil || sharesImage || shareItems != nil }
+    private var sharingEnabled: Bool { shareItems != nil || shareURL != nil || (sharesImage && galleryView.selectedImage != nil) }
 
-        if let name = controls.moreSystemImage, let image = UIImage(systemName: name) {
-            moreItem.image = image
-            navigationItem.rightBarButtonItem = moreItem
-        } else {
-            navigationItem.rightBarButtonItem = nil
+    private func applyLayout() {
+        let context = PhotoViewerContext(
+            item: selectedItem, image: galleryView.selectedImage, selection: selection, imageCount: imageCount,
+            canShare: sharingEnabled, canOpenOriginal: externalURL != nil,
+            share: { [weak self] in self?.sharePhoto(nil) },
+            dismiss: { [weak self] in self?.onDismissRequested?() },
+            openOriginal: { [weak self] in self?.openExternalURL() }
+        )
+        let layout: PhotoViewerLayout
+        if let provided = layoutProvider?(context) { layout = provided }
+        else if let configuredLayout { layout = configuredLayout }
+        else if let custom = toolbarProvider?() {
+            layout = PhotoViewerLayout(leadingNavigationItems: [.close], trailingNavigationItems: [.more],
+                toolbarItems: [.share, .flexibleSpace] + custom.centerItems.map { .custom($0) }
+                    + [.flexibleSpace] + custom.trailingItems.map { .custom($0) } + [.openOriginal])
+        } else { layout = .photos }
+        let menu = menuProvider?()
+        navigationItem.leftBarButtonItems = resolve(layout.leadingNavigationItems, menu: menu)
+        navigationItem.rightBarButtonItems = resolve(layout.trailingNavigationItems, menu: menu)
+        let bottom = resolve(layout.toolbarItems, menu: menu)
+        setToolbarItems(bottom, animated: false)
+        if layout.showsHeader && activeControls.showsHeader {
+            if let titleView = layout.titleView {
+                navigationItem.title = nil
+                if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
+                navigationItem.titleView = titleView
+            } else if !activeTitle.isEmpty || !activeSubtitle.isEmpty {
+                updateHeader(title: activeTitle, subtitle: activeSubtitle, style: activeHeaderStyle)
+            } else { clearHeader() }
+        } else { clearHeader() }
+        let currentPosition = imageCount == 0 ? 0 : selection + 1
+        galleryView.setPositionLabel(text: "\(currentPosition) of \(imageCount)",
+            accessibilityLabel: "Photo \(currentPosition) of \(imageCount)",
+            visible: layout.showsPositionLabel ?? activeControls.showsPositionLabel)
+        galleryView.configureAccessories(showsFilmstrip: layout.showsFilmstrip, showsCaption: layout.showsCaption,
+            reservesToolbar: !bottom.isEmpty, bottomInset: layout.accessoryBottomInset)
+        setOverlay(layout.overlayController)
+    }
+
+    private func clearHeader() {
+        navigationItem.titleView = nil
+        navigationItem.title = nil
+        if #available(iOS 26.0, *) { navigationItem.subtitle = nil }
+    }
+
+    private func resolve(_ descriptors: [PhotoViewerBarItem], menu: UIMenu?) -> [UIBarButtonItem] {
+        var hasAction = false
+        let result = descriptors.compactMap { descriptor -> UIBarButtonItem? in
+            let item: UIBarButtonItem
+            switch descriptor {
+            case .flexibleSpace: return UIBarButtonItem(systemItem: .flexibleSpace)
+            case .fixedSpace(let width):
+                let space = UIBarButtonItem(systemItem: .fixedSpace)
+                space.width = max(0, width)
+                return space
+            case .custom(let custom): hasAction = true; return custom
+            case .close:
+                guard let symbol = activeControls.closeSystemImage else { return nil }
+                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
+                                       target: self, action: #selector(closeViewer))
+                item.accessibilityLabel = "Close photos"
+            case .share:
+                guard sharingConfigured, let symbol = activeControls.shareSystemImage else { return nil }
+                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
+                                       target: self, action: #selector(sharePhoto(_:)))
+                item.accessibilityLabel = "Share photo"
+                item.isEnabled = sharingEnabled
+            case .more:
+                guard let menu, !menu.children.isEmpty, let symbol = activeControls.moreSystemImage else { return nil }
+                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain, target: nil, action: nil)
+                item.menu = menu
+                item.accessibilityLabel = "More photo actions"
+            case .openOriginal:
+                guard externalURL != nil, let symbol = activeControls.externalSystemImage else { return nil }
+                item = UIBarButtonItem(image: UIImage(systemName: symbol), style: .plain,
+                                       target: self, action: #selector(openExternalURL))
+                item.accessibilityLabel = externalActionTitle
+            }
+            item.tintColor = .white
+            hasAction = true
+            return item
         }
+        return hasAction ? result : []
+    }
+
+    private func setOverlay(_ controller: UIViewController?) {
+        guard overlayController !== controller else { return }
+        overlayController?.willMove(toParent: nil)
+        overlayController?.view.removeFromSuperview()
+        overlayController?.removeFromParent()
+        overlayController = controller
+        guard let controller else { return }
+        addChild(controller)
+        controller.view.translatesAutoresizingMaskIntoConstraints = false
+        galleryView.customChromeContainer.addSubview(controller.view)
+        NSLayoutConstraint.activate([
+            controller.view.leadingAnchor.constraint(equalTo: galleryView.customChromeContainer.leadingAnchor),
+            controller.view.trailingAnchor.constraint(equalTo: galleryView.customChromeContainer.trailingAnchor),
+            controller.view.topAnchor.constraint(equalTo: galleryView.customChromeContainer.topAnchor),
+            controller.view.bottomAnchor.constraint(equalTo: galleryView.customChromeContainer.bottomAnchor)
+        ])
+        controller.didMove(toParent: self)
     }
 
     private func updateHeader(
@@ -786,17 +881,53 @@ final class PhotoViewerGalleryController: UIViewController {
                 var configuration = glassTitleButton.configuration ?? .glass()
                 configuration.title = title
                 configuration.subtitle = subtitle.isEmpty ? nil : subtitle
+                let titleFont = headerAppearance.font(headerAppearance.titleFont, style: .headline, traits: traitCollection)
+                let subtitleFont = headerAppearance.font(headerAppearance.subtitleFont, style: .subheadline, traits: traitCollection)
+                let titleColor = headerAppearance.titleColor
+                let subtitleColor = headerAppearance.subtitleColor
+                configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                    var attributes = attributes
+                    if let titleFont { attributes.font = titleFont }
+                    if let titleColor { attributes.foregroundColor = titleColor }
+                    return attributes
+                }
+                configuration.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                    var attributes = attributes
+                    if let subtitleFont { attributes.font = subtitleFont }
+                    if let subtitleColor { attributes.foregroundColor = subtitleColor }
+                    return attributes
+                }
+                titleHeightConstraint.isActive = true
+                titleWidthConstraint.isActive = true
+                titleWidthConstraint.constant = max(44, headerAppearance.maximumWidth)
+                titleHeightConstraint.constant = titleFont == nil && subtitleFont == nil ? 44
+                    : max(44, (titleFont ?? .preferredFont(forTextStyle: .headline)).lineHeight
+                        + (subtitle.isEmpty ? 0 : (subtitleFont ?? .preferredFont(forTextStyle: .subheadline)).lineHeight) + 8)
                 glassTitleButton.configuration = configuration
                 glassTitleButton.accessibilityLabel = [title, subtitle].filter { !$0.isEmpty }.joined(separator: ", ")
             case .system:
                 navigationItem.titleView = nil
                 navigationItem.title = title
                 navigationItem.subtitle = subtitle.isEmpty ? nil : subtitle
+                if let bar = navigationController?.navigationBar {
+                    let appearance = bar.standardAppearance.copy()
+                    var titleAttributes: [NSAttributedString.Key: Any] = [.foregroundColor: UIColor.white]
+                    if let font = headerAppearance.font(headerAppearance.titleFont, style: .headline, traits: traitCollection) { titleAttributes[.font] = font }
+                    if let color = headerAppearance.titleColor { titleAttributes[.foregroundColor] = color }
+                    appearance.titleTextAttributes = titleAttributes
+                    var subtitleAttributes: [NSAttributedString.Key: Any] = [.foregroundColor: UIColor.white.withAlphaComponent(0.62)]
+                    if let font = headerAppearance.font(headerAppearance.subtitleFont, style: .subheadline, traits: traitCollection) { subtitleAttributes[.font] = font }
+                    if let color = headerAppearance.subtitleColor { subtitleAttributes[.foregroundColor] = color }
+                    appearance.subtitleTextAttributes = subtitleAttributes
+                    bar.standardAppearance = appearance
+                    bar.scrollEdgeAppearance = appearance
+                    bar.compactAppearance = appearance
+                }
             }
         } else {
             navigationItem.title = nil
             navigationItem.titleView = titleSubtitleView
-            titleSubtitleView.update(title: title, subtitle: subtitle)
+            titleSubtitleView.update(title: title, subtitle: subtitle, appearance: headerAppearance)
         }
     }
 
@@ -816,14 +947,18 @@ final class PhotoViewerGalleryController: UIViewController {
         return []
     }
 
-    @objc private func sharePhoto() {
+    @objc private func sharePhoto(_ sender: UIBarButtonItem?) {
         let items = activityItems()
         guard !items.isEmpty else { return }
         let activityController = UIActivityViewController(
             activityItems: items,
             applicationActivities: nil
         )
-        activityController.popoverPresentationController?.barButtonItem = shareItem
+        if let sender { activityController.popoverPresentationController?.barButtonItem = sender }
+        else {
+            activityController.popoverPresentationController?.sourceView = galleryView
+            activityController.popoverPresentationController?.sourceRect = CGRect(x: galleryView.bounds.midX, y: galleryView.bounds.midY, width: 1, height: 1)
+        }
         present(activityController, animated: true)
     }
 
@@ -832,52 +967,15 @@ final class PhotoViewerGalleryController: UIViewController {
         UIApplication.shared.open(externalURL)
     }
 
-    func refreshSharing() {
-        shareItem.isEnabled = shareItems != nil || shareURL != nil || (sharesImage && galleryView.selectedImage != nil)
-        updateToolbarItems(controls: activeControls)
-        updateMoreMenu(controls: activeControls)
-    }
-
-    private func updateToolbarItems(controls: PhotoViewerControls) {
-        var items: [UIBarButtonItem] = []
-        let shareImage = controls.shareSystemImage.flatMap { UIImage(systemName: $0) }
-        let externalImage = controls.externalSystemImage.flatMap { UIImage(systemName: $0) }
-        shareItem.isEnabled = shareItems != nil || shareURL != nil || (sharesImage && galleryView.selectedImage != nil)
-        let custom = toolbarProvider?()
-        if shareURL != nil || sharesImage || shareItems != nil, let shareImage {
-            if custom == nil && (externalURL == nil || externalImage == nil) {
-                items.append(UIBarButtonItem(systemItem: .flexibleSpace))
-            }
-            shareItem.image = shareImage
-            items.append(shareItem)
-        }
-        if let custom {
-            items.append(UIBarButtonItem(systemItem: .flexibleSpace))
-            items.append(contentsOf: custom.centerItems)
-            items.append(UIBarButtonItem(systemItem: .flexibleSpace))
-            items.append(contentsOf: custom.trailingItems)
-        }
-        if externalURL != nil, let externalImage {
-            if custom == nil { items.append(UIBarButtonItem(systemItem: .flexibleSpace)) }
-            openItem.image = externalImage
-            items.append(openItem)
-        }
-        setToolbarItems(items, animated: false)
-    }
-
-    private func updateMoreMenu(controls: PhotoViewerControls) {
-        let menu = menuProvider?()
-        moreItem.menu = menu
-        let hasActions = !(menu?.children.isEmpty ?? true)
-        moreItem.isHidden = !hasActions
-        navigationItem.rightBarButtonItem = hasActions && controls.moreSystemImage != nil ? moreItem : nil
-    }
+    func refreshSharing() { applyLayout() }
 
 }
 
 private final class PhotoViewerTitleSubtitleView: UIView {
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
+    private var maximumWidth: CGFloat = 250
+    private lazy var widthLimit = widthAnchor.constraint(lessThanOrEqualToConstant: 250)
     private lazy var stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
 
     override init(frame: CGRect) {
@@ -904,14 +1002,20 @@ private final class PhotoViewerTitleSubtitleView: UIView {
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            widthAnchor.constraint(lessThanOrEqualToConstant: 250)
+            widthLimit
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(title: String, subtitle: String) {
+    func update(title: String, subtitle: String, appearance: PhotoViewerHeaderAppearance) {
+        maximumWidth = max(44, appearance.maximumWidth)
+        widthLimit.constant = maximumWidth
+        titleLabel.font = appearance.font(appearance.titleFont, style: .subheadline, traits: traitCollection) ?? .preferredFont(forTextStyle: .subheadline)
+        subtitleLabel.font = appearance.font(appearance.subtitleFont, style: .caption2, traits: traitCollection) ?? .preferredFont(forTextStyle: .caption2)
+        titleLabel.textColor = appearance.titleColor ?? .white
+        subtitleLabel.textColor = appearance.subtitleColor ?? .secondaryLabel
         titleLabel.text = title
         subtitleLabel.text = subtitle
         accessibilityLabel = "\(title), \(subtitle)"
@@ -920,7 +1024,7 @@ private final class PhotoViewerTitleSubtitleView: UIView {
 
     override var intrinsicContentSize: CGSize {
         let size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        return CGSize(width: min(250, size.width), height: size.height)
+        return CGSize(width: min(maximumWidth, size.width), height: size.height)
     }
 }
 
@@ -1002,6 +1106,13 @@ private final class PhotosStylePagingScrollView: UIScrollView {
     }
 }
 
+private final class PhotoViewerOverlayContainer: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+}
+
 @MainActor
 final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onSelectionChanged: ((Int) -> Void)?
@@ -1024,6 +1135,9 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         return label
     }()
 
+    let customChromeContainer: UIView = PhotoViewerOverlayContainer()
+    private var reservesBottomToolbar = true
+    private var accessoryBottomInset: CGFloat = 0
     private let backdropView = UIView()
     private let pagingScrollView = PhotosStylePagingScrollView()
     private let scrubber = PhotoViewerFilmstripView()
@@ -1129,6 +1243,9 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         addSubview(scrubber)
         addSubview(positionLabel)
         addSubview(captionLabel)
+        customChromeContainer.backgroundColor = .clear
+        customChromeContainer.alpha = 0
+        addSubview(customChromeContainer)
         pagingScrollView.addGestureRecognizer(dismissalPan)
         pagingScrollView.addGestureRecognizer(dismissalPinch)
         addGestureRecognizer(edgeDismissalPan)
@@ -1152,6 +1269,7 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         let dismissalEdge: UIRectEdge = effectiveUserInterfaceLayoutDirection == .rightToLeft ? .right : .left
         if edgeDismissalPan.edges != dismissalEdge { edgeDismissalPan.edges = dismissalEdge }
         backdropView.frame = bounds
+        customChromeContainer.frame = bounds
         let stride = pageStride
         // Native paging advances by the scroll view's bounds width. Include
         // the photo gutter in that width, while this view clips to the canvas.
@@ -1186,7 +1304,8 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         // A navigation controller adds its toolbar to this view's safe area
         // after presentation and selection updates. Use the window's device
         // inset so those bar updates cannot move the filmstrip or caption.
-        let footerTop = bounds.height - deviceBottomInset - footerControlHeight + footerSafeAreaOverlap
+        let footerTop = bounds.height - deviceBottomInset
+            - (reservesBottomToolbar ? footerControlHeight - footerSafeAreaOverlap : 0) - accessoryBottomInset
         let countHeight = ceil(positionLabel.font.lineHeight)
         let countSpace = positionLabelEnabled ? countHeight + 10 : 0
         scrubber.frame = CGRect(x: 4, y: footerTop - filmstripGap - countSpace - 32,
@@ -1199,6 +1318,16 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         isLayingOut = false
         updatePagingParallax()
         startEntranceIfPossible()
+    }
+
+    func configureAccessories(showsFilmstrip: Bool, showsCaption: Bool, reservesToolbar: Bool, bottomInset: CGFloat) {
+        scrubber.isHidden = !showsFilmstrip
+        captionLabel.isHidden = !showsCaption
+        if reservesBottomToolbar != reservesToolbar || accessoryBottomInset != bottomInset {
+            reservesBottomToolbar = reservesToolbar
+            accessoryBottomInset = max(0, bottomInset)
+            setNeedsLayout()
+        }
     }
 
     func setPositionLabel(text: String, accessibilityLabel: String, visible: Bool) {
@@ -1489,6 +1618,8 @@ final class PhotoViewerGalleryView: UIView, UIScrollViewDelegate, UIGestureRecog
         let changes = { self.positionLabel.alpha = targetAlpha }
         captionLabel.alpha = chromeVisible && entranceCompleted && !currentPageIsZoomed ? 1 - progress : 0
         captionLabel.accessibilityElementsHidden = captionLabel.alpha <= 0.01
+        customChromeContainer.alpha = chromeVisible && entranceCompleted ? 1 - progress : 0
+        customChromeContainer.accessibilityElementsHidden = customChromeContainer.alpha <= 0.01
         if animated {
             UIView.animate(withDuration: 0.16, animations: changes)
         } else {

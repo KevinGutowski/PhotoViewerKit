@@ -32,11 +32,43 @@ struct ViewerDemo: View {
                         present(PhotoViewerController(items: items, controls: .minimal))
                     }
                     Button("System header") {
-                        present(PhotoViewerController(items: items, headerStyle: .system, sharesImage: true))
+                        present(PhotoViewerController(items: items, headerStyle: .system, sharesImage: true, layout: .navigationBar))
                     }
                     Button("SwiftUI full-screen cover") {
                         selection = 0
                         showingCover = true
+                    }
+                }
+                Section("Layouts and typography") {
+                    Button("Share at top right") {
+                        present(PhotoViewerController(items: items, sharesImage: true, layout: .navigationBar))
+                    }
+                    Button("Custom header fonts") {
+                        present(PhotoViewerController(items: items, sharesImage: true, layout: .navigationBar,
+                            headerAppearance: .init(titleFont: .systemFont(ofSize: 22, weight: .bold),
+                                                    subtitleFont: .systemFont(ofSize: 11),
+                                                    subtitleColor: .systemYellow)))
+                    }
+                    Button("Custom title view and bar order") {
+                        present(PhotoViewerController(items: items, sharesImage: true, moreMenu: demoMenu,
+                            layoutProvider: { context in
+                                let label = UILabel()
+                                label.text = context.item?.title?.uppercased()
+                                label.font = .preferredFont(forTextStyle: .caption1)
+                                label.textColor = .systemMint
+                                label.sizeToFit()
+                                let actions = demoToolbar(item: context.item ?? items[0], image: context.image)
+                                return .init(leadingNavigationItems: [.close], trailingNavigationItems: [.share],
+                                    toolbarItems: actions.centerItems.map { .custom($0) } + [.flexibleSpace, .more],
+                                    titleView: label)
+                            }))
+                    }
+                    Button("Custom overlay controls") {
+                        present(PhotoViewerController(items: items, sharesImage: true,
+                            layoutProvider: { context in
+                                .init(overlayController: DemoOverlayController(context: context),
+                                      showsHeader: false, accessoryBottomInset: 64)
+                            }))
                     }
                 }
                 Section("Loading") {
@@ -107,7 +139,13 @@ struct ViewerDemo: View {
         controls.showsPositionLabel = showsCount
         present(PhotoViewerController(
             items: items, controls: controls, sharesImage: true,
-            moreMenu: demoMenu, toolbar: demoToolbar
+            moreMenu: demoMenu,
+            layoutProvider: { context in
+                let actions = demoToolbar(item: context.item ?? items[0], image: context.image)
+                return .init(leadingNavigationItems: [.close], trailingNavigationItems: [.more],
+                    toolbarItems: [.share, .flexibleSpace] + actions.centerItems.map { .custom($0) }
+                        + [.flexibleSpace] + actions.trailingItems.map { .custom($0) })
+            }
         ))
     }
 
@@ -189,5 +227,60 @@ struct ViewerDemo: View {
         guard let root = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController else { return }
         viewer.present(from: root)
+    }
+}
+
+
+/// Pass empty overlay space through to the viewer's paging and zoom gestures.
+private final class DemoOverlayCanvas: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+}
+
+@MainActor
+private final class DemoOverlayController: UIViewController {
+    private let context: PhotoViewerContext
+
+    init(context: PhotoViewerContext) {
+        self.context = context
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func loadView() {
+        view = DemoOverlayCanvas()
+        view.backgroundColor = .clear
+        let close = UIButton(type: .system)
+        close.setTitle("Close", for: .normal)
+        close.addAction(UIAction { [context] _ in context.dismiss() }, for: .touchUpInside)
+        let share = UIButton(type: .system)
+        share.setTitle("Share photo", for: .normal)
+        share.setImage(UIImage(systemName: "square.and.arrow.up"), for: .normal)
+        share.isEnabled = context.canShare
+        share.addAction(UIAction { [context] _ in context.share() }, for: .touchUpInside)
+        for button in [close, share] {
+            if #available(iOS 26.0, *) {
+                var config = UIButton.Configuration.glass()
+                config.title = button.title(for: .normal)
+                config.image = button.image(for: .normal)
+                config.imagePadding = 8
+                config.contentInsets = .init(top: 12, leading: 20, bottom: 12, trailing: 20)
+                button.configuration = config
+            }
+            button.tintColor = .white
+            button.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(button)
+        }
+        NSLayoutConstraint.activate([
+            close.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            share.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            share.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            share.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            close.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
     }
 }
